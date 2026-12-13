@@ -56,6 +56,11 @@ pub fn tick(now_ns: u64) {
     }
 }
 
+/// Whether `pfn` is the vvar frame or a vDSO image frame, which every process maps.
+pub fn is_shared_frame(pfn: usize) -> bool {
+    unsafe { VVAR_PFN != 0 && (pfn == VVAR_PFN || (0..NPAGES).any(|i| IMAGE_PFNS[i] == pfn)) }
+}
+
 /// Map vvar + vDSO into `mm`; returns the vDSO base for AT_SYSINFO_EHDR.
 pub fn map(mm: &Mm) -> KResult<u64> {
     let n = unsafe { NPAGES } as u64;

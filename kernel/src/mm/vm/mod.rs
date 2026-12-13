@@ -381,9 +381,19 @@ impl Mm {
         let mut inner = self.inner.write();
         // must be fully mapped
         let mut a = start;
+        let mut shared_special = false;
         while a < end {
-            match find_vma(&inner.vmas, a) { Some(v) => a = v.end, None => return Err(ENOMEM) }
+            match find_vma(&inner.vmas, a) {
+                Some(v) => {
+                    // vvar and the vDSO map frames shared by every process (`vdso::map`):
+                    // a write fault on these MAP_SHARED VMAs would write the global frame.
+                    shared_special |= matches!(v.name, VmaName::Vdso | VmaName::Vvar);
+                    a = v.end
+                }
+                None => return Err(ENOMEM),
+            }
         }
+        if prot & PROT_WRITE != 0 && shared_special { return Err(EACCES) }
         Self::split_at(&mut inner, start);
         Self::split_at(&mut inner, end);
         for (_, v) in inner.vmas.range_mut(start..end) { v.prot = prot; }
@@ -899,6 +909,9 @@ impl Mm {
             }
             // write to a read-only present page in a writable VMA: COW or shared upgrade
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
+            // The vvar and vDSO frames are mapped by every process (`vdso::map`): whatever
+            // VMA maps one, it is never made writable in place (a private one copies it below).
+            if vma.shared() && crate::vdso::is_shared_frame(pfn) { return Err(EACCES) }
             if vma.shared() || (e & SW_MMIO) != 0 || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
                 *pte = e | W | D;
                 unsafe { cpu::invlpg(page) };
@@ -1251,7 +1264,6 @@ impl Mm {
             return Ok(0);
         }
         let mut done = 0usize;
-        let mut need_flush: Option<(u64, u64)> = None;
         let mut prefetched: Option<(Arc<dyn Inode>, u64, usize)> = None;
         while done < buf.len() {
             if addr >= USER_END {
@@ -1268,6 +1280,15 @@ impl Mm {
                 break;
             }
             if write && !force && (vma.prot & PROT_WRITE == 0) {
+                break;
+            }
+            // A forced write (PTRACE_POKETEXT/POKEDATA) to a read-only page is made on a
+            // private copy (below). A shared VMA has no private copy to make, so without
+            // PROT_WRITE the write is refused, as on Linux; vvar is one. The vDSO is not:
+            // its VMA is MAP_SHARED only because every process maps the same frames
+            // (`vdso::map`), and its page is copied like a private one, as on Linux.
+            let vdso = matches!(vma.name, VmaName::Vdso);
+            if write && vma.shared() && !vdso && (vma.prot & PROT_WRITE == 0) {
                 break;
             }
             // Demand-fault the page in without sleeping under Mm::inner.write()
@@ -1291,19 +1312,24 @@ impl Mm {
                 break;
             }
             let mut pfn = ((*pte & ADDR_MASK) >> 12) as usize;
-            if write && !vma.shared() && (*pte & W == 0) {
+            if write && (!vma.shared() || vdso) && (*pte & W == 0) {
                 // Forced COW on a read-only private page (e.g. PTRACE_POKETEXT on .text).
                 if pfn == zero_pfn() || frame::refcount(pfn) > 1 {
                     let np = frame::alloc_page().ok_or(ENOMEM)?;
                     unsafe { core::ptr::copy_nonoverlapping(page_ptr(pfn), page_ptr(np), PAGE_SIZE) };
                     let flags = *pte & !ADDR_MASK;
                     *pte = ((np as u64) << 12) | flags;
+                    // Gather-then-free, as in the write fault: the old frame's reference
+                    // goes only once no CPU can still reach it through this PTE. Bump
+                    // tlb_gen so PCID reloads the stale mapping when switching back to
+                    // this Mm (even on UP), and shoot down the other active CPUs.
+                    self.tlb_gen.fetch_add(1, Ordering::SeqCst);
+                    if gdt::percpu().active_mm == (self as *const Mm as u64) {
+                        unsafe { cpu::invlpg(page) };
+                    }
+                    self.shootdown_others(page, page + 4096);
                     frame::put(pfn);
                     pfn = np;
-                    need_flush = Some(match need_flush {
-                        Some((s, e)) => (s.min(page), e.max(page + 4096)),
-                        None => (page, page + 4096),
-                    });
                 }
             }
             unsafe {
@@ -1322,19 +1348,6 @@ impl Mm {
             };
         }
         if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
-        if let Some((start, end)) = need_flush {
-            // Bump tlb_gen unconditionally so PCID reloads stale RO mappings when
-            // switching back to this Mm (even on UP), and shoot down active CPUs.
-            self.tlb_gen.fetch_add(1, Ordering::SeqCst);
-            if gdt::percpu().active_mm == (self as *const Mm as u64) {
-                let mut a = start;
-                while a < end {
-                    unsafe { cpu::invlpg(a) };
-                    a += 4096;
-                }
-            }
-            self.shootdown_others(start, end);
-        }
         if done == 0 { Err(EFAULT) } else { Ok(done) }
     }
 }
