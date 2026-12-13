@@ -525,10 +525,11 @@ impl Inode for ProcDir {
                     "max_user_watches" => ProcFile::new(0o644, Box::new(|| Ok(b"524288\n".to_vec()))),
                     "max_user_instances" => ProcFile::new(0o644, Box::new(|| Ok(b"1024\n".to_vec()))),
                     "max_queued_events" => ProcFile::new(0o644, Box::new(|| Ok(b"16384\n".to_vec()))),
-                    "boot_id" | "uuid" => ProcFile::new(0o444, Box::new(|| {
-                        let mut r = [0u8; 16]; crate::random::fill(&mut r);
+                    "boot_id" | "uuid" => { let boot = s == "boot_id"; ProcFile::new(0o444, Box::new(move || {
+                        // `boot_id` stays the same for the whole boot; `uuid` is new on every read.
+                        let r = if boot { crate::random::boot_id() } else { let mut r = [0u8; 16]; crate::random::fill(&mut r); r };
                         Ok(format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-a{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6] & 15, r[7], r[8] & 15, r[9], r[10], r[11], r[12], r[13], r[14], r[15]).into_bytes())
-                    })),
+                    })) }
                     "entropy_avail" => ProcFile::new(0o444, Box::new(|| Ok(b"256\n".to_vec()))),
                     _ => return Err(ENOENT),
                 })

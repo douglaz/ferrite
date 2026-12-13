@@ -11,6 +11,7 @@ const RESEED_INTERVAL_NS: u64 = 60_000_000_000; // or every 60 seconds
 static HAS_RDRAND: AtomicBool = AtomicBool::new(false);
 static HAS_RDSEED: AtomicBool = AtomicBool::new(false);
 static EVENT_POOL: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+static BOOT_ID: SpinLock<Option<[u8; 16]>> = SpinLock::new(None);
 
 struct Rng {
     key: [u32; 8],
@@ -143,4 +144,10 @@ pub fn fill(out: &mut [u8]) {
     let k = block(&r.key, r.ctr);
     r.ctr = r.ctr.wrapping_add(1);
     r.key.copy_from_slice(&k[..8]);
+}
+
+/// 16 random bytes drawn on first use and then fixed until reboot
+/// (`/proc/sys/kernel/random/boot_id`, Linux `proc_do_uuid` with a static table).
+pub fn boot_id() -> [u8; 16] {
+    *BOOT_ID.lock().get_or_insert_with(|| { let mut b = [0u8; 16]; fill(&mut b); b })
 }
