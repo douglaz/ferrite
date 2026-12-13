@@ -54,6 +54,9 @@ fn iovecs(iov: u64, cnt: usize) -> KResult<Vec<(u64, usize)>> {
     for i in 0..cnt {
         let e: [u64; 2] = uaccess::read(iov + i as u64 * 16)?;
         if (e[1] as isize) < 0 { return Err(EINVAL) }
+        // IoBuf::U / IoSrc::U copy without a range check (as sys_read/sys_write
+        // check first), so every entry must lie in user space.
+        uaccess::check(e[0], e[1] as usize)?;
         v.push((e[0], e[1] as usize));
     }
     Ok(v)

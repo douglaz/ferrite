@@ -43,7 +43,7 @@ impl Inode for Mem {
     fn kind(&self) -> u32 { S_IFCHR }
     fn read_at(&self, _off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         if let (1 | 2, IoBuf::U(a, n)) = (self.kind, &*buf) {
-            crate::mm::uaccess::clear_user_checked(*a, *n)?;
+            crate::mm::uaccess::clear_user(*a, *n)?;
             return Ok(*n);
         }
         match self.kind {
