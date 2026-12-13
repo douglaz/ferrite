@@ -44,6 +44,8 @@ pub const SETFL_MASK: u32 =
     crate::fs::O_APPEND | crate::fs::O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME;
 
 // ---- `preadv2` / `pwritev2` flags (`<uapi/linux/fs.h>`) ----
+pub const RWF_DSYNC: u32 = 0x02;
+pub const RWF_SYNC: u32 = 0x04;
 pub const RWF_APPEND: u32 = 0x10;
 pub const RWF_NOAPPEND: u32 = 0x20;
 

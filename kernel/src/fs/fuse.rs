@@ -806,8 +806,12 @@ impl Inode for FuseInode {
         put_u64(&mut p, fh);
         put_u32(&mut p, 0);
         put_u32(&mut p, 0);
-        let _ = self.conn.call(FUSE_FSYNC, self.nodeid, &p);
-        Ok(())
+        // A server that does not implement FUSE_FSYNC (ENOSYS) has nothing to sync, as
+        // on Linux (`fuse_fsync_common()`); any other error is the caller's.
+        match self.conn.call(FUSE_FSYNC, self.nodeid, &p) {
+            Ok(_) | Err(ENOSYS) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {

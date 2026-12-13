@@ -6,7 +6,8 @@ use crate::errno::*;
 use crate::fs::*;
 use crate::mm::uaccess;
 use crate::uapi::fs::{
-    RWF_APPEND, RWF_NOAPPEND, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET, UIO_MAXIOV,
+    RWF_APPEND, RWF_DSYNC, RWF_NOAPPEND, RWF_SYNC, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE,
+    SEEK_SET, UIO_MAXIOV,
 };
 use super::{file, with_file};
 use crate::syscall::R;
@@ -113,15 +114,33 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> 
             return Ok(f.write(&IoSrc::K(buf))? as i64);
         }
     }
+    let sync = rwf & (RWF_DSYNC | RWF_SYNC) != 0;
+    // `pwritev2` flags at the file position: each part goes where `force_append` says,
+    // as at an explicit offset, and the position moves only once the write (and its
+    // sync, with RWF_DSYNC or RWF_SYNC) has succeeded, as on Linux (`do_writev()` stores
+    // a local copy of it on success): hold it for the whole call, write at a copy as
+    // `File::write()` would, and store the copy last.
+    let mut held = None;
+    if rwf != 0 && off.is_none() && !f.no_pos {
+        if !f.writable() { return Err(EBADF) }
+        held = Some(f.pos.lock());
+    }
+    let mut cur = held.as_ref().map(|p| **p);
     let mut total = 0i64;
     for (b, l) in vecs {
         if l == 0 { continue }
-        let n = match off {
-            Some(o) => {
+        let n = match (off, cur.as_mut()) {
+            (Some(o), _) => {
                 let pos = if force_append { f.inode.stat().size } else { o as u64 + total as u64 };
                 f.inode.write_at(pos, &IoSrc::U(b, l), Some(&f))
             }
-            None => f.write(&IoSrc::U(b, l)),
+            (None, Some(c)) => {
+                if force_append { *c = f.inode.stat().size; }
+                let r = f.inode.write_at(*c, &IoSrc::U(b, l), Some(&f));
+                if let Ok(n) = r { *c += n as u64; }
+                r
+            }
+            (None, None) => f.write(&IoSrc::U(b, l)),
         };
         match n {
             Ok(n) => {
@@ -132,6 +151,18 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> 
                 if total == 0 { return Err(e) }
                 break;
             }
+        }
+    }
+    // `pwritev2(2)` `RWF_DSYNC`/`RWF_SYNC`: the data is durable before the call
+    // returns, as if followed by `fdatasync`/`fsync`; a failed sync fails the
+    // call (Linux `generic_write_sync`).
+    if total > 0 && sync {
+        f.inode.sync()?;
+    }
+    if let (Some(mut p), Some(c)) = (held, cur) {
+        *p = c;
+        if total > 0 && crate::fs::inotify::has_watches() {
+            crate::fs::inotify::notify_inode(&f.inode, crate::fs::inotify::IN_MODIFY, 0, &[]);
         }
     }
     Ok(total)

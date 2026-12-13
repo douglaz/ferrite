@@ -460,6 +460,10 @@ impl Inode for Fat32Inode {
         Ok(done)
     }
 
+    /// Writes reach the device as they are made (nothing is cached here), so what is
+    /// left is the device's own write cache.
+    fn sync(&self) -> KResult<()> { self.fs.dev.flush() }
+
     fn truncate(&self, len: u64) -> KResult<()> {
         if self.is_dir { return Err(EISDIR); }
         let _g = self.fs.io_lock.lock();

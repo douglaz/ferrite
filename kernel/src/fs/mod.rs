@@ -285,7 +285,7 @@ pub struct File {
     pub path: SmallPath,
     pub kind: u32,
     pub seekable: bool,
-    no_pos: bool,
+    pub(crate) no_pos: bool,
 }
 
 impl File {
