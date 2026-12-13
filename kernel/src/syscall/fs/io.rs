@@ -65,6 +65,8 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
         if o < 0 { return Err(EINVAL) }
         if !f.seekable { return Err(ESPIPE) }
     }
+    // before the vectors are read: an empty one still needs the access mode
+    if !f.readable() { return Err(EBADF) }
     let mut total = 0i64;
     for (b, l) in iovecs(iov, cnt)? {
         if l == 0 { continue }
@@ -91,8 +93,9 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> 
     if let Some(o) = off {
         if o < 0 { return Err(EINVAL) }
         if !f.seekable { return Err(ESPIPE) }
-        if !f.writable() { return Err(EBADF) }
     }
+    // before the vectors are read: an empty one still needs the access mode
+    if !f.writable() { return Err(EBADF) }
     let vecs = iovecs(iov, cnt)?;
     let force_append = ((f.flags() & O_APPEND != 0) || (rwf & RWF_APPEND != 0))
         && (rwf & RWF_NOAPPEND == 0);
@@ -168,6 +171,8 @@ pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
     let fi = file(inp)?;
     let fo = file(out)?;
     let mut off: Option<i64> = if offp != 0 { Some(uaccess::read(offp)?) } else { None };
+    // read_at/write_at below bypass File::read/File::write and their mode checks.
+    if !fi.readable() || !fo.writable() { return Err(EBADF) }
     let mut buf = alloc::vec![0u8; count.min(65536)];
     let mut total = 0usize;
     while total < count {
@@ -191,6 +196,8 @@ pub fn sys_copy_file_range(fdin: i32, offin: u64, fdout: i32, offout: u64, len: 
     let fo = file(fdout)?;
     let mut oi: Option<i64> = if offin != 0 { Some(uaccess::read(offin)?) } else { None };
     let mut oo: Option<i64> = if offout != 0 { Some(uaccess::read(offout)?) } else { None };
+    // read_at/write_at below bypass File::read/File::write and their mode checks.
+    if !fi.readable() || !fo.writable() { return Err(EBADF) }
     let mut buf = alloc::vec![0u8; len.min(65536)];
     let mut total = 0;
     while total < len {

@@ -307,8 +307,9 @@ impl File {
         Ok(Arc::new(File { inode, pos: SleepMutex::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path, kind: S_IFREG, seekable: true, no_pos: false }))
     }
     #[inline] pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
-    #[inline] pub fn readable(&self) -> bool { self.flags() & O_ACCMODE != O_WRONLY && self.flags() & O_PATH == 0 }
-    #[inline] pub fn writable(&self) -> bool { self.flags() & O_ACCMODE != O_RDONLY && self.flags() & O_PATH == 0 }
+    // Access mode 3 (both bits set) opens a descriptor for ioctl only: neither readable nor writable.
+    #[inline] pub fn readable(&self) -> bool { matches!(self.flags() & O_ACCMODE, O_RDONLY | O_RDWR) && self.flags() & O_PATH == 0 }
+    #[inline] pub fn writable(&self) -> bool { matches!(self.flags() & O_ACCMODE, O_WRONLY | O_RDWR) && self.flags() & O_PATH == 0 }
     #[inline] pub fn nonblock(&self) -> bool { self.flags() & O_NONBLOCK != 0 }
 
     #[inline]
