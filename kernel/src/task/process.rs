@@ -72,6 +72,22 @@ pub struct ProcInner {
     pub dumpable: u8,
     pub pdeathsig: u32,
     pub subreaper: bool,
+    /// What `/proc/<pid>` shows for the zombie, which has no task left (see `ZombieInfo`).
+    pub zombie_info: Option<ZombieInfo>,
+}
+
+/// Saved at exit from the thread that stands for the process: the group leader,
+/// or, after a non-leader `execve`, the thread that ran it (`successor`), which
+/// Linux makes the new leader. The start time stays the process's original one.
+#[derive(Clone, Copy, Default)]
+pub struct ZombieInfo {
+    pub comm: [u8; 16],
+    pub start_time: u64,
+    pub sig_blocked: u64,
+    pub no_new_privs: bool,
+    pub seccomp_mode: u8,
+    /// The tid of the thread whose exit replaces this record.
+    pub successor: Option<i32>,
 }
 
 pub struct Process {
@@ -170,6 +186,7 @@ impl Process {
                 parent, children: Vec::new(), threads: Vec::new(), tracees: Vec::new(), tracee_exits: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), groups: Vec::new(), stop_report: None,
                 rlimits: default_rlimits(), self_rusage: RusageStats::default(), child_rusage: RusageStats::default(), ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
+                zombie_info: None,
             }),
             child_wq: WaitQueue::new(),
             exit_wq: Arc::new(WaitQueue::new()),
@@ -627,8 +644,26 @@ pub fn exit_thread_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
     let th_majflt = cur.majflt.load(Ordering::Relaxed);
     let th_nvcsw = cur.nvcsw.load(Ordering::Relaxed);
     let th_nivcsw = cur.nivcsw.load(Ordering::Relaxed);
+    // taken before proc.inner (lock order)
+    let snap = ZombieInfo {
+        comm: *cur.comm.lock(),
+        start_time: cur.start_time,
+        sig_blocked: cur.sig.lock().mask,
+        no_new_privs: cur.no_new_privs.load(Ordering::Acquire),
+        seccomp_mode: cur.seccomp_mode.load(Ordering::Acquire),
+        successor: None,
+    };
     let last = {
         let mut pi = proc.inner.lock();
+        let last_thread = pi.threads.len() == 1;
+        match pi.zombie_info {
+            _ if cur.tid == proc.pid => pi.zombie_info = Some(snap),
+            Some(z) if z.successor == Some(cur.tid) => {
+                pi.zombie_info = Some(ZombieInfo { start_time: z.start_time, ..snap })
+            }
+            None if last_thread => pi.zombie_info = Some(snap),
+            _ => {}
+        }
         pi.self_rusage.utime_ns = pi.self_rusage.utime_ns.saturating_add(ut);
         pi.self_rusage.stime_ns = pi.self_rusage.stime_ns.saturating_add(st);
         pi.self_rusage.minflt = pi.self_rusage.minflt.saturating_add(th_minflt);

@@ -60,8 +60,10 @@ impl Inode for ProcComm {
         Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o644, nlink: 1, uid, gid, blksize: 1024, ..Default::default() }
     }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
-        let t = proc_task(self.pid).ok_or(ESRCH)?;
-        let c = *t.comm.lock();
+        let c = match proc_task(self.pid) {
+            Some(t) => *t.comm.lock(),
+            None => zombie_info(self.pid).ok_or(ESRCH)?.comm,
+        };
         let n = c.iter().position(|&b| b == 0).unwrap_or(16);
         let mut v = c[..n].to_vec();
         v.push(b'\n');
@@ -256,6 +258,9 @@ impl ProcDir {
                 for (vpid, _) in self.pid_ns.all_procs() { v.push(format!("{}", vpid).into_bytes()); }
                 v
             }
+            DirKind::Pid(pid) if proc_task(*pid).is_none() && zombie_info(*pid).is_some() => {
+                ZOMBIE_ENTRIES.iter().map(|s| s.as_bytes().to_vec()).collect()
+            }
             DirKind::Pid(_) => ["stat", "status", "cmdline", "comm", "exe", "cwd", "root", "fd", "fdinfo", "maps", "environ", "statm", "mounts", "task", "ns", "uid_map", "gid_map", "setgroups", "cgroup", "limits", "oom_score_adj"]
                 .iter().map(|s| s.as_bytes().to_vec()).collect(),
             DirKind::Fd(pid) | DirKind::FdInfo(pid) => {
@@ -281,6 +286,29 @@ impl ProcDir {
     }
 }
 
+/// For a zombie (exited, not yet reaped, no task left): what was saved at exit.
+/// `None` for anything else, including a process that has no task yet.
+fn zombie_info(pid: i32) -> Option<process::ZombieInfo> {
+    let p = process::find_proc(pid)?;
+    let pi = p.inner.lock();
+    if pi.exit_status.is_none() || !pi.threads.is_empty() { return None }
+    Some(pi.zombie_info.unwrap_or_default())
+}
+
+/// The entries of a zombie's `/proc/<pid>`: those that need no task.
+const ZOMBIE_ENTRIES: [&str; 10] =
+    ["stat", "status", "comm", "cmdline", "environ", "maps", "statm", "cgroup", "limits", "oom_score_adj"];
+
+/// A zombie's address space is gone: its cmdline, environ and maps read empty.
+fn empty_if_zombie(pid: i32) -> KResult<Vec<u8>> {
+    zombie_info(pid).map(|_| Vec::new()).ok_or(ESRCH)
+}
+
+fn comm_string(c: &[u8; 16]) -> String {
+    let n = c.iter().position(|&b| b == 0).unwrap_or(16);
+    String::from_utf8_lossy(&c[..n]).into_owned()
+}
+
 fn proc_task(pid: i32) -> Option<Arc<task::Task>> {
     if let Some(p) = process::find_proc(pid) {
         let t = p.inner.lock().threads.first().cloned();
@@ -291,7 +319,9 @@ fn proc_task(pid: i32) -> Option<Arc<task::Task>> {
 
 fn proc_ugid(pid: i32) -> (u32, u32) {
     proc_task(pid)
-        .map(|t| { let c = t.proc.creds(); (c.euid, c.egid) })
+        .map(|t| t.proc.clone())
+        .or_else(|| zombie_info(pid).and_then(|_| process::find_proc(pid)))
+        .map(|p| { let c = p.creds(); (c.euid, c.egid) })
         .unwrap_or((0, 0))
 }
 
@@ -420,23 +450,34 @@ impl Inode for ProcDir {
             }
             DirKind::Pid(pid) => {
                 let pid = *pid;
-                let t = proc_task(pid).ok_or(ENOENT)?;
-                let (uid, gid) = { let c = t.proc.creds(); (c.euid, c.egid) };
+                let p = match proc_task(pid) {
+                    Some(t) => t.proc.clone(),
+                    // A zombie has no task left: only these entries, all answered without one.
+                    None if zombie_info(pid).is_some() => {
+                        if !ZOMBIE_ENTRIES.contains(&s) { return Err(ENOENT) }
+                        process::find_proc(pid).ok_or(ENOENT)?
+                    }
+                    None => return Err(ENOENT),
+                };
+                let (uid, gid) = { let c = p.creds(); (c.euid, c.egid) };
+                let host_pid = p.pid;
                 let pns = self.pid_ns.clone();
                 let pns2 = self.pid_ns.clone();
-                let host_pid = t.proc.pid;
                 Ok(match s {
                     "stat" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || pid_stat(pid, &pns))),
                     "status" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || pid_status(pid, &pns2))),
                     "statm" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || {
-                        let t = proc_task(pid).ok_or(ESRCH)?;
+                        let Some(t) = proc_task(pid) else {
+                            // a zombie has no address space (Linux: all zeros)
+                            return zombie_info(pid).map(|_| b"0 0 0 0 0 0 0\n".to_vec()).ok_or(ESRCH);
+                        };
                         let (vs, rss) = t.mm().mem_stats();
                         let rss = rss.max(1);
                         let vs = vs.max(rss);
                         Ok(format!("{} {} 0 0 0 0 0\n", vs, rss).into_bytes())
                     })),
-                    "cmdline" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.read().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
-                    "environ" => ProcFile::new_owned(0o400, uid, gid, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.read().env; Ok(mm.read_bytes(a, (b - a) as usize)) })),
+                    "cmdline" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || { let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) }; let mm = t.mm(); let (a, b) = mm.inner.read().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
+                    "environ" => ProcFile::new_owned(0o400, uid, gid, Box::new(move || { let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) }; let mm = t.mm(); let (a, b) = mm.inner.read().env; Ok(mm.read_bytes(a, (b - a) as usize)) })),
                     "comm" => Arc::new(ProcComm { ino: alloc_ino(), pid }),
                     "exe" => link_owned(uid, gid, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let p = t.mm().inner.read().exe_path.clone(); Ok(p) })),
                     "cwd" => link_owned(uid, gid, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; Ok(t.cwd().1) })),
@@ -640,12 +681,14 @@ fn state_char(t: &task::Task) -> char {
 fn pid_stat(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let t = proc_task(pid);
     let p = process::find_proc(pid).or_else(|| t.as_ref().map(|x| x.proc.clone())).ok_or(ESRCH)?;
-    let comm = t.as_ref().map(|t| { let c = *t.comm.lock(); let n = c.iter().position(|&b| b == 0).unwrap_or(16); String::from_utf8_lossy(&c[..n]).into_owned() }).unwrap_or_default();
+    let zinfo = if t.is_none() { zombie_info(pid) } else { None };
+    let comm_raw = match (&t, &zinfo) { (Some(t), _) => *t.comm.lock(), (None, Some(z)) => z.comm, _ => [0; 16] };
+    let comm = comm_string(&comm_raw);
     let st = match &t { Some(t) => state_char(t), None => 'Z' };
     let vpid = t.as_ref().map(|x| x.tid_in_ns(pid_ns)).unwrap_or_else(|| p.pid_in_ns(pid_ns));
     let ppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(pid_ns)).unwrap_or(0);
     let (pgid, sid) = (p.pgid_in_ns(pid_ns), p.sid_in_ns(pid_ns));
-    let start = t.as_ref().map(|t| t.start_time / 10_000_000).unwrap_or(0);
+    let start = t.as_ref().map(|t| t.start_time).or(zinfo.map(|z| z.start_time)).unwrap_or(0) / 10_000_000;
     let (utime, stime, cutime, cstime, minflt, majflt, nthreads) = {
         let pi = p.inner.lock();
         let nt = pi.threads.len().max(1);
@@ -693,7 +736,9 @@ fn pid_stat(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
 fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let t = proc_task(pid);
     let p = process::find_proc(pid).or_else(|| t.as_ref().map(|x| x.proc.clone())).ok_or(ESRCH)?;
-    let comm = t.as_ref().map(|t| { let c = *t.comm.lock(); let n = c.iter().position(|&b| b == 0).unwrap_or(16); String::from_utf8_lossy(&c[..n]).into_owned() }).unwrap_or_default();
+    let zinfo = if t.is_none() { zombie_info(pid) } else { None };
+    let comm_raw = match (&t, &zinfo) { (Some(t), _) => *t.comm.lock(), (None, Some(z)) => z.comm, _ => [0; 16] };
+    let comm = comm_string(&comm_raw);
     let st = match &t { Some(t) => match state_char(t) { 'R' => "R (running)", 'S' => "S (sleeping)", 'T' => "T (stopped)", _ => "Z (zombie)" }, None => "Z (zombie)" };
     let c = p.creds();
     let viewer_uns = task::current().proc.user_ns();
@@ -702,7 +747,7 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let (mask, pend, nnp, secc) = t.as_ref().map(|t| {
         let s = t.sig.lock();
         (s.mask, s.pending, t.no_new_privs.load(core::sync::atomic::Ordering::Acquire) as u8, t.seccomp_mode.load(core::sync::atomic::Ordering::Acquire))
-    }).unwrap_or((0, 0, 0, 0));
+    }).unwrap_or_else(|| zinfo.map(|z| (z.sig_blocked, 0, z.no_new_privs as u8, z.seccomp_mode)).unwrap_or((0, 0, 0, 0)));
     let (vsize_kb, rss_kb) = t.as_ref().map(|t| { let (v, r) = t.mm().mem_stats(); (v * 4, r * 4) }).unwrap_or((0, 0));
     let (mut sig_ign, mut sig_cgt) = (0u64, 0u64);
     {
@@ -751,7 +796,7 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
 }
 
 fn maps(pid: i32) -> KResult<Vec<u8>> {
-    let t = proc_task(pid).ok_or(ESRCH)?;
+    let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) };
     let mm = t.mm();
     let inner = mm.inner.read();
     let mut s = String::new();

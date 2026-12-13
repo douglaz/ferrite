@@ -337,9 +337,13 @@ const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 
 /// Deliver one pending signal. Returns true if something was done.
+/// The exits below never return, so `cur` is dropped before each of them: a
+/// reference held across one keeps the task, its kernel stack and its FPU
+/// state allocated forever.
 pub fn deliver(f: &mut TrapFrame) -> bool {
     let cur = current_arc();
     if cur.exec_killed.load(Ordering::Acquire) {
+        drop(cur);
         process::exit_thread(0);
     }
     let (sig, info) = loop {
@@ -407,8 +411,8 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
                 do_stop(&cur, sig);
                 return true;
             }
-            Default_::Core => process::exit_group_with_frame(sig as i32 | 0x80, Some(f)),
-            _ => process::exit_group_with_frame(sig as i32, Some(f)),
+            Default_::Core => { drop(cur); process::exit_group_with_frame(sig as i32 | 0x80, Some(f)) }
+            _ => { drop(cur); process::exit_group_with_frame(sig as i32, Some(f)) }
         }
     }
     // syscall restart handling
@@ -424,6 +428,7 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         f.vector = 0;
     }
     if setup_frame(&cur, f, sig, &act, &info).is_err() {
+        drop(cur);
         process::exit_group(SIGSEGV as i32 | 0x80);
     }
     if act.flags & SA_RESETHAND != 0 {

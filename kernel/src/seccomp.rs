@@ -588,6 +588,9 @@ pub fn check_syscall_slow(f: &mut TrapFrame) -> bool {
             };
             let cur_arc = current_arc();
             signal::force_seccomp_sigsys(&cur_arc, info);
+            // Not held across the exit below: with SIGSYS at its default action,
+            // delivery ends the process and never returns here.
+            drop(cur_arc);
             // Deliver SIGSYS immediately before returning to user space!
             crate::task::exit_to_user_fast(f, true, false);
             false

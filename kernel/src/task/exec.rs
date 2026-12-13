@@ -248,6 +248,11 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
             sched::schedule();
         }
     }
+    // the exec'ing thread now stands for the process (Linux makes it the leader): a
+    // leader that already exited, whether killed just above or before this exec, no
+    // longer names the zombie, this thread's exit does (`ZombieInfo`); a leader that
+    // execs has left no record yet
+    if let Some(z) = cur.proc.inner.lock().zombie_info.as_mut() { z.successor = Some(cur.tid); }
     let old = cur.set_mm(mm);
     cur.mm_ref().activate();
     drop(old);

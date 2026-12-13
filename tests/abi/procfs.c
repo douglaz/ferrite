@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <pthread.h>
 
 static char *slurp(const char *p, size_t *len) {
     static char buf[65536];
@@ -32,8 +34,36 @@ static const char *field(const char *text, const char *key) {
     return v;
 }
 
+/* The thread left behind when its leader exits: waits for the leader to be
+ * gone, then execs this program again in mode zexec_mode. */
+static int zexec_pipe[2];
+static char *zexec_mode;
+static void *zexec_thread(void *arg) {
+    char **argv = arg, c;
+    read(zexec_pipe[0], &c, 1);
+    usleep(50000);
+    char *args[] = { argv[0], zexec_mode, NULL };
+    execv(argv[0], args);
+    _exit(1);
+}
+
+/* Started by the exec'd program, which then exits alone: renames itself and
+ * outlives it. */
+static void *zworker_thread(void *arg) {
+    (void)arg;
+    prctl(PR_SET_NAME, "zworker");
+    usleep(50000);
+    _exit(5);
+}
+
 int main(int argc, char **argv) {
-    (void)argc;
+    if (argc > 1 && !strcmp(argv[1], "zexec-exit")) _exit(4);
+    if (argc > 1 && !strcmp(argv[1], "zexec-worker")) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, zworker_thread, NULL) != 0) _exit(1);
+        syscall(SYS_exit, 0);
+        _exit(1);
+    }
     char buf[512], path[128];
     ssize_t n;
     pid_t me = getpid();
@@ -173,9 +203,66 @@ int main(int argc, char **argv) {
     printf("child PPid is me %d\n", atoi(field(st, "PPid:")) == me);
     kill(c, SIGKILL);
     usleep(20000);
+    siginfo_t zi;
+    memset(&zi, 0, sizeof zi);
+    int zr = waitid(P_PID, c, &zi, WEXITED | WNOWAIT); /* dead, not reaped */
+    CHECK("zombie waitid killed", zr == 0 && zi.si_pid == c && zi.si_code == CLD_KILLED && zi.si_status == SIGKILL);
     st = slurp(path, NULL);
     printf("zombie State: %s\n", field(st, "State:"));
+    printf("zombie Name: %s\n", field(st, "Name:"));
     waitpid(c, NULL, 0);
+    /* a child that exited normally is a zombie the same way until reaped */
+    pid_t ez = fork();
+    if (ez == 0) _exit(3);
+    char epath[64];
+    snprintf(epath, sizeof epath, "/proc/%d/status", ez);
+    memset(&zi, 0, sizeof zi);
+    zr = waitid(P_PID, ez, &zi, WEXITED | WNOWAIT);
+    CHECK("exited zombie waitid", ez > 0 && zr == 0 && zi.si_pid == ez && zi.si_code == CLD_EXITED && zi.si_status == 3);
+    char *est = slurp(epath, NULL);
+    printf("exited zombie State: %s\n", field(est, "State:"));
+    printf("exited zombie Name: %s\n", field(est, "Name:"));
+    waitpid(ez, NULL, 0);
+    /* a non-leader thread execs after its leader has exited, then exits: the
+     * zombie is named after the program it ran last, not the leader */
+    pid_t xz = fork();
+    if (xz == 0) {
+        prctl(PR_SET_NAME, "zleader");
+        zexec_mode = "zexec-exit";
+        pthread_t th;
+        if (pipe(zexec_pipe) != 0 || pthread_create(&th, NULL, zexec_thread, argv) != 0) _exit(1);
+        write(zexec_pipe[1], "x", 1);
+        syscall(SYS_exit, 0); /* the leader alone */
+        _exit(1);
+    }
+    snprintf(epath, sizeof epath, "/proc/%d/status", xz);
+    memset(&zi, 0, sizeof zi);
+    zr = waitid(P_PID, xz, &zi, WEXITED | WNOWAIT);
+    CHECK("exec'd zombie waitid", xz > 0 && zr == 0 && zi.si_pid == xz && zi.si_code == CLD_EXITED && zi.si_status == 4);
+    est = slurp(epath, NULL);
+    printf("exec'd zombie State: %s\n", field(est, "State:"));
+    printf("exec'd zombie Name: %s\n", field(est, "Name:"));
+    waitpid(xz, NULL, 0);
+    /* the same, but the exec'd program starts a worker and exits before it: the
+     * thread that exec'd is the leader now, so the zombie keeps its name */
+    xz = fork();
+    if (xz == 0) {
+        prctl(PR_SET_NAME, "zleader");
+        zexec_mode = "zexec-worker";
+        pthread_t th;
+        if (pipe(zexec_pipe) != 0 || pthread_create(&th, NULL, zexec_thread, argv) != 0) _exit(1);
+        write(zexec_pipe[1], "x", 1);
+        syscall(SYS_exit, 0);
+        _exit(1);
+    }
+    snprintf(epath, sizeof epath, "/proc/%d/status", xz);
+    memset(&zi, 0, sizeof zi);
+    zr = waitid(P_PID, xz, &zi, WEXITED | WNOWAIT);
+    CHECK("exec'd worker zombie waitid", xz > 0 && zr == 0 && zi.si_pid == xz && zi.si_code == CLD_EXITED && zi.si_status == 5);
+    est = slurp(epath, NULL);
+    printf("exec'd worker zombie State: %s\n", field(est, "State:"));
+    printf("exec'd worker zombie Name: %s\n", field(est, "Name:"));
+    waitpid(xz, NULL, 0);
     struct stat sst;
     errno = 0;
     printf("reaped pid dir gone: %s\n", stat(path, &sst) < 0 ? errname(errno) : "exists");
