@@ -383,13 +383,27 @@ pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn Block
     String::from(dev_name)
 }
 
-/// Register a SCSI / USB Mass Storage disk as `/dev/sd{a..z}` (major 8).
+/// Linux's SCSI disk majors: 16 disks on each, 16 minors per disk (the disk and 15 partitions).
+const SD_MAJORS: [u64; 16] = [8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135];
+
+/// Register a SCSI / USB Mass Storage disk as `/dev/sda`..`sdz`, `sdaa`.. with Linux's device
+/// numbers: the 17th disk is `sdq` on major 65, minor 0. Minors are 8 bits wide, so a major
+/// holds 16 disks; after 256 disks since boot a new one is refused.
 pub fn register(dev: Arc<dyn BlockDevice>) -> String {
     let mut n = NEXT_SD.lock();
     let idx = *n;
+    if idx >= SD_MAJORS.len() * 16 {
+        drop(n);
+        crate::println!("blk: no SCSI disk number left for {}", dev.name());
+        return String::new();
+    }
     *n += 1;
     drop(n);
-    let letter = (b'a' + (idx as u8).min(25)) as char;
-    let dev_name = format!("sd{}", letter);
-    register_named(&dev_name, 8, (idx as u64) * 16, dev)
+    let letter = |i: usize| (b'a' + i as u8) as char;
+    let dev_name = if idx < 26 {
+        format!("sd{}", letter(idx))
+    } else {
+        format!("sd{}{}", letter(idx / 26 - 1), letter(idx % 26))
+    };
+    register_named(&dev_name, SD_MAJORS[idx / 16], (idx % 16) as u64 * 16, dev)
 }
