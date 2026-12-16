@@ -216,6 +216,9 @@ impl Inode for BlkInode {
         }
         Ok(done)
     }
+    /// `fsync`/`fdatasync`: writes go straight to the device (no cache above it),
+    /// so flushing the device's volatile write cache is all there is to do.
+    fn sync(&self) -> KResult<()> { self.dev.flush() }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         let bs = self.dev.block_size();
         let bytes = self.dev.num_blocks() * bs as u64;
