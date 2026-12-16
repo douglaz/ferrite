@@ -10,7 +10,7 @@
 //!   drive is read-only unless the command line grants one partition or disk.
 //! - A queue (and its DMA buffer) belongs to one command until that command
 //!   completes; a queue whose command times out is retired, never reused.
-//! - `flush_all` (sync/fsync) and `shutdown` (poweroff, reboot, panic: NVMe
+//! - `flush_all` and `shutdown` (poweroff, reboot, panic: NVMe
 //!   normal shutdown, which commits the drive's volatile write cache).
 mod policy;
 
@@ -1025,7 +1025,8 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     blk::register_named(&dev_name, 259, (ctrl_idx as u64) * 16, ns);
 }
 
-/// Empties every writable drive's volatile write cache (sync, fsync).
+/// Empties every writable drive's volatile write cache (before shutdown; `sync(2)`
+/// flushes every disk through `blk::flush_all`).
 pub fn flush_all() {
     let ctrls: Vec<Arc<NvmeCtrl>> = CTRLS.lock().clone();
     for c in ctrls {

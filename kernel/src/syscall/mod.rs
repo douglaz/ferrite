@@ -253,7 +253,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
-        162 => { if !crate::fs::ext4::sync_all(false) { crate::nvme::flush_all(); } Ok(0) }
+        162 => { crate::fs::ext4::sync_all(false); crate::blk::flush_all(); Ok(0) }
         164 => sys_settimeofday(f.rdi, f.rsi),
         165 => sys_mount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         166 => sys_umount(f.rdi, f.rsi as u32),

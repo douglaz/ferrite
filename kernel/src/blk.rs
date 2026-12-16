@@ -260,6 +260,8 @@ impl Inode for BlkInode {
 }
 
 static DISKS: SpinLock<Vec<Arc<BlkInode>>> = SpinLock::new(Vec::new());
+/// Whole disks only, not their partitions (`flush_all` flushes each disk once).
+static WHOLE_DISKS: SpinLock<Vec<Arc<dyn BlockDevice>>> = SpinLock::new(Vec::new());
 static NEXT_SD: SpinLock<usize> = SpinLock::new(0);
 
 pub fn open_blk(rdev: u64) -> KResult<Arc<dyn Inode>> {
@@ -289,6 +291,17 @@ pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
         .find(|d| d.major == maj && d.minor == min)
         .map(|d| d.dev.clone())
         .ok_or(ENXIO)
+}
+
+/// Flush the volatile write cache of every registered disk (`sync(2)`). A failure is
+/// logged; `sync(2)` has no way to report it.
+pub fn flush_all() {
+    let disks: Vec<Arc<dyn BlockDevice>> = WHOLE_DISKS.lock().clone();
+    for dev in disks {
+        if let Err(e) = dev.flush() {
+            crate::println!("blk: flush of {} failed: {:?}", dev.name(), e);
+        }
+    }
 }
 
 fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>, write_lock: &Arc<SleepMutex<()>>) {
@@ -411,6 +424,7 @@ fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn Bl
 pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) -> String {
     let write_lock = Arc::new(SleepMutex::new(()));
     register_one(dev_name, major, minor, dev.clone(), &write_lock);
+    WHOLE_DISKS.lock().push(dev.clone());
     scan_partitions(dev_name, major, minor, &dev, &write_lock);
     String::from(dev_name)
 }
