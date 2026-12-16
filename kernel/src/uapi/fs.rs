@@ -33,6 +33,8 @@ pub const AT_EMPTY_PATH: u32 = 0x1000;
 pub const AT_STATX_SYNC_TYPE: u32 = 0x6000;
 
 // ---- `open(2)` / `fcntl(2)` status flags (`<uapi/asm-generic/fcntl.h>`) ----
+/// Also set by `O_SYNC` (`__O_SYNC | O_DSYNC` = `0o04010000`).
+pub const O_DSYNC: u32 = 0o00010000;
 pub const O_ASYNC: u32 = 0o00020000;
 pub const O_DIRECT: u32 = 0o00040000;
 pub const O_LARGEFILE: u32 = 0o00100000;

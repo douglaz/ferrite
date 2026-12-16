@@ -191,7 +191,9 @@ impl Inode for BlkInode {
         }
         Ok(done)
     }
-    fn write_at(&self, off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+    /// With `O_DSYNC` (or `O_SYNC`) on the file, the device's write cache is flushed
+    /// before the write returns, and a failed flush fails the write.
+    fn write_at(&self, off: u64, src: &IoSrc, f: Option<&File>) -> KResult<usize> {
         let bs = self.dev.block_size() as u64;
         let total = self.dev.num_blocks() * bs;
         if off >= total || src.len() == 0 { return Ok(0) }
@@ -213,6 +215,9 @@ impl Inode for BlkInode {
             src.get(done, &mut kbuf[in_blk..in_blk + copy])?;
             self.dev.write_blocks(lba, &kbuf[..io_len])?;
             done += copy;
+        }
+        if f.is_some_and(|f| f.flags() & crate::uapi::fs::O_DSYNC != 0) {
+            self.dev.flush()?;
         }
         Ok(done)
     }
