@@ -16,7 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::uaccess;
 use crate::sync::SleepMutex;
@@ -350,11 +350,45 @@ impl Drop for File {
 #[derive(Clone)]
 pub struct FdEntry { pub file: Arc<File>, pub cloexec: bool }
 
-#[derive(Clone)]
-pub struct FdTable { pub fds: Vec<Option<FdEntry>>, pub limit: usize }
+pub struct FdTable {
+    pub fds: Vec<Option<FdEntry>>,
+    pub limit: usize,
+    pub posix_owner: locks::TableOwner,
+    /// The tasks using this table (Linux `files_struct.count`): 1 for a new table or a
+    /// copy, one more per `clone(CLONE_FILES)`, one less per task that leaves it (exit,
+    /// `unshare`, `execve`, `CLOSE_RANGE_UNSHARE`). Unlike the table's `Arc` count, it
+    /// leaves out passing references such as a read of `/proc/<pid>/fd`.
+    tasks: AtomicUsize,
+}
+
+/// A copy is a new table: it owns none of this one's record locks (Linux `dup_fd()`).
+impl Clone for FdTable {
+    fn clone(&self) -> Self {
+        Self { fds: self.fds.clone(), limit: self.limit, posix_owner: locks::TableOwner::new(), tasks: AtomicUsize::new(1) }
+    }
+}
 
 impl FdTable {
-    pub fn new() -> Self { Self { fds: Vec::new(), limit: 1024 } }
+    pub fn new() -> Self {
+        Self { fds: Vec::new(), limit: 1024, posix_owner: locks::TableOwner::new(), tasks: AtomicUsize::new(1) }
+    }
+    /// `clone()` that fails with ENOMEM instead of panicking when the copy cannot be allocated.
+    pub fn try_clone(&self) -> KResult<Self> {
+        let mut fds = Vec::new();
+        fds.try_reserve_exact(self.fds.len()).map_err(|_| ENOMEM)?;
+        fds.extend(self.fds.iter().cloned());
+        Ok(Self { fds, limit: self.limit, posix_owner: locks::TableOwner::new(), tasks: AtomicUsize::new(1) })
+    }
+    /// Another task uses this table too.
+    pub fn shared(&self) -> bool { self.tasks.load(Ordering::Acquire) > 1 }
+    /// A task created by `clone(CLONE_FILES)` uses this table.
+    pub fn attach(&self) { self.tasks.fetch_add(1, Ordering::AcqRel); }
+    /// A task stops using this table. The last one to leave releases the record locks
+    /// taken through it (Linux `put_files_struct()`), even while a passing reference such
+    /// as a `/proc/<pid>/fd` read still holds the table.
+    pub fn detach(&self) {
+        if self.tasks.fetch_sub(1, Ordering::AcqRel) == 1 { self.posix_owner.release() }
+    }
     pub fn get(&self, fd: i32) -> KResult<Arc<File>> {
         if fd < 0 { return Err(EBADF) }
         self.fds.get(fd as usize).and_then(|e| e.as_ref()).map(|e| e.file.clone()).ok_or(EBADF)

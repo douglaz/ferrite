@@ -18,8 +18,29 @@ pub const LOCK_UN: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
-    Pid(i32),
+    /// POSIX locks: the descriptor table they were taken through (`TableOwner`).
+    Table(usize),
     Ofd(usize),
+}
+
+/// The owner of the POSIX record locks taken through one descriptor table (Linux
+/// `fl_owner_t`, `current->files`). Every table has its own: a copy of a table
+/// holds none of its locks, and the locks a table still holds go with it.
+pub struct TableOwner(usize);
+
+impl TableOwner {
+    pub fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+    pub fn owner(&self) -> Owner { Owner::Table(self.0) }
+    /// Releases every record lock taken through the table (its last task left it).
+    pub fn release(&self) { release_all_posix(self.owner()) }
+}
+
+/// A table no task ever used holds no locks; releasing again finds none.
+impl Drop for TableOwner {
+    fn drop(&mut self) { self.release() }
 }
 
 #[derive(Clone, Copy)]
@@ -168,16 +189,16 @@ pub fn do_flock(inode_key: usize, file_id: usize, op: u32) -> KResult<()> {
     r
 }
 
-/// Release all POSIX locks held by `pid` across all inodes (on process exit).
+/// Release all POSIX locks held by `owner` across all inodes (its table is gone).
 #[inline]
-pub fn release_all_posix(pid: i32) {
+fn release_all_posix(owner: Owner) {
     if ACTIVE_LOCKS.load(Ordering::Acquire) == 0 { return }
     let mut woke = false;
     {
         let mut map = RANGE_LOCKS.lock();
         map.retain(|_, list| {
             let before = list.len();
-            list.retain(|l| l.owner != Owner::Pid(pid));
+            list.retain(|l| l.owner != owner);
             let after = list.len();
             if after < before {
                 ACTIVE_LOCKS.fetch_sub(before - after, Ordering::Release);
@@ -189,17 +210,17 @@ pub fn release_all_posix(pid: i32) {
     if woke { LOCK_WQ.wake_all(); }
 }
 
-/// Release all POSIX locks held by `pid` on `inode_key` (Linux semantics: closing
-/// any fd to the inode drops all POSIX locks of the process on that inode).
+/// Release all POSIX locks held by `owner` on `inode_key` (Linux semantics: closing
+/// any fd to the inode drops all POSIX locks its table holds on that inode).
 #[inline]
-pub fn release_posix_on_close(pid: i32, inode_key: usize) {
+pub fn release_posix_on_close(owner: Owner, inode_key: usize) {
     if ACTIVE_LOCKS.load(Ordering::Acquire) == 0 { return }
     let mut woke = false;
     {
         let mut map = RANGE_LOCKS.lock();
         if let Some(list) = map.get_mut(&inode_key) {
             let before = list.len();
-            list.retain(|l| l.owner != Owner::Pid(pid));
+            list.retain(|l| l.owner != owner);
             let after = list.len();
             if after < before {
                 ACTIVE_LOCKS.fetch_sub(before - after, Ordering::Release);

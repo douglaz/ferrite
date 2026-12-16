@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(allocator_ext)] // Arc::try_new (CLOSE_RANGE_UNSHARE, unshare(CLONE_FILES))
 #![allow(dead_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 

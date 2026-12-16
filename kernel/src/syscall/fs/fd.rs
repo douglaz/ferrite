@@ -59,7 +59,7 @@ pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
             let owner = if cmd == F_OFD_GETLK {
                 fs::locks::Owner::Ofd(f.file_id())
             } else {
-                fs::locks::Owner::Pid(current().pid())
+                ft.read().posix_owner.owner()
             };
             if let Some((ct, cs, cl, cp)) = fs::locks::get_range_lock(
                 f.inode_key(),
@@ -95,7 +95,7 @@ pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
             let owner = if ofd {
                 fs::locks::Owner::Ofd(f.file_id())
             } else {
-                fs::locks::Owner::Pid(pid)
+                ft.read().posix_owner.owner()
             };
             let blocking = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
             fs::locks::set_range_lock(

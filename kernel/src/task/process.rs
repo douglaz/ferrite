@@ -471,6 +471,8 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
     if fl & CLONE_CHILD_CLEARTID != 0 { t.clear_child_tid.store(a.child_tid, Ordering::Relaxed); }
     if fl & CLONE_PARENT_SETTID != 0 { uaccess::write(a.parent_tid, &ret_tid)?; }
     if fl & CLONE_CHILD_SETTID != 0 { t.mm().write_bytes(a.child_tid, &vtid.to_ne_bytes())?; }
+    // Counted once the clone can no longer fail (a child that never runs never detaches).
+    if fl & CLONE_FILES != 0 { t.fdt().read().attach(); }
     let vfork = if fl & CLONE_VFORK != 0 {
         let c = Arc::new((WaitQueue::new(), AtomicU32::new(0)));
         *t.vfork_done.lock() = Some(c.clone());
@@ -574,6 +576,15 @@ pub fn unshare(flags: u64) -> KResult<()> {
     } else {
         None
     };
+    // Linux `unshare_fd()`: only a table that another task uses is copied; the task keeps
+    // a table of its own, and the record locks it holds. A copy that cannot be allocated
+    // fails the call with ENOMEM before anything is changed.
+    let new_files = if flags & CLONE_FILES != 0 && cur.fdt().read().shared() {
+        let copy = cur.fdt().read().try_clone()?;
+        Some(Arc::try_new(LazyBrRwLock::new(copy)).map_err(|_| ENOMEM)?)
+    } else {
+        None
+    };
 
     // Commit changes atomically
     if let Some(u) = new_user_ns {
@@ -596,9 +607,10 @@ pub fn unshare(flags: u64) -> KResult<()> {
         *cur.fs.lock() = Arc::new(SpinLock::new(cloned_fs));
         cur.fs_shared.store(false, Ordering::Release);
     }
-    if flags & CLONE_FILES != 0 {
-        let cloned_fdt = Arc::new(LazyBrRwLock::new(cur.files().read().clone()));
-        cur.set_files(cloned_fdt);
+    if let Some(f) = new_files {
+        let old = cur.set_files(f);
+        old.read().detach();
+        drop(old);
         cur.files_shared.store(false, Ordering::Release);
     }
     if new_mnt.is_some() || new_pid.is_some() || new_net.is_some() {
@@ -653,6 +665,17 @@ pub fn exit_thread_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
         seccomp_mode: cur.seccomp_mode.load(Ordering::Acquire),
         successor: None,
     };
+    // Leave the table before the thread list: `execve()` counts the table's tasks once the
+    // threads it killed have left the list, and the last task to leave releases its locks
+    // before the exit is reported. (Reuse a shared empty FdTable to avoid a heap alloc.)
+    let empty_fdt = EMPTY_FDT.try_get().cloned().unwrap_or_else(|| {
+        let f = Arc::new(LazyBrRwLock::new(FdTable::new()));
+        EMPTY_FDT.set(f.clone());
+        f
+    });
+    let old_files = cur.set_files(empty_fdt);
+    old_files.read().detach();
+    drop(old_files);
     let last = {
         let mut pi = proc.inner.lock();
         let last_thread = pi.threads.len() == 1;
@@ -679,14 +702,6 @@ pub fn exit_thread_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
         let mut pi = proc.inner.lock();
         pi.self_rusage.maxrss_kib = pi.self_rusage.maxrss_kib.max(rss_kib);
     }
-    // drop resources we can release now (reuse shared empty FdTable to avoid heap alloc on exit)
-    let empty_fdt = EMPTY_FDT.try_get().cloned().unwrap_or_else(|| {
-        let f = Arc::new(LazyBrRwLock::new(FdTable::new()));
-        EMPTY_FDT.set(f.clone());
-        f
-    });
-    let old_files = cur.set_files(empty_fdt);
-    drop(old_files);
     if last { exit_process(&proc, status); }
     // switch to kernel page tables before dropping our mm
     let kmm = KERNEL_MM.get().clone();
@@ -706,7 +721,6 @@ static EMPTY_FDT: crate::sync::Once<Arc<LazyBrRwLock<FdTable>>> = crate::sync::O
 
 fn exit_process(proc: &Arc<Process>, status: i32) {
     ptrace::on_tracer_exit(proc);
-    crate::fs::locks::release_all_posix(proc.pid);
     let status = proc.inner.lock().group_exiting.unwrap_or(status);
 
     // If PID 1 of a non-init PidNs exits, zap all remaining members of this PidNs

@@ -12,9 +12,9 @@ use crate::fs::{self, *};
 use crate::mm::uaccess::{self, read_cstr};
 use crate::task::{self, current};
 use crate::uapi::fs::{
-    ALLPERMS, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_VALID, DEV_TTYS0_RDEV, MAXSYMLINKS, MFD_CLOEXEC,
-    MFD_HUGETLB, MFD_HUGE_MASK, MFD_KNOWN_BASE, MFD_NAME_MAX, O_DIRECT, O_TMPFILE_BIT, PATH_MAX,
-    R_OK, W_OK,
+    ALLPERMS, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, CLOSE_RANGE_VALID, DEV_TTYS0_RDEV,
+    MAXSYMLINKS, MFD_CLOEXEC, MFD_HUGETLB, MFD_HUGE_MASK, MFD_KNOWN_BASE, MFD_NAME_MAX, O_DIRECT,
+    O_TMPFILE_BIT, PATH_MAX, R_OK, W_OK,
 };
 use crate::uapi::ioctl::TIOCSCTTY;
 use super::{check_dir_write, file, start_at};
@@ -230,17 +230,35 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
 }
 
 pub fn sys_close(fd: i32) -> R {
-    let e = current().fdt().lock().close(fd)?;
-    fs::locks::release_posix_on_close(current().pid(), e.file.inode_key());
+    let (owner, e) = { let mut t = current().fdt().lock(); (t.posix_owner.owner(), t.close(fd)?) };
+    fs::locks::release_posix_on_close(owner, e.file.inode_key());
     drop(e);
     Ok(0)
 }
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
     if first > last || flags & !CLOSE_RANGE_VALID != 0 { return Err(EINVAL) }
-    let ft = current().files();
+    // `CLOSE_RANGE_UNSHARE` (Linux `close_range()`): a table that another task still
+    // uses (`CLONE_FILES`) is first replaced by a private copy, as
+    // `unshare(CLONE_FILES)` does, so the range is closed only for the caller. A
+    // copy that cannot be allocated fails the call with ENOMEM and leaves the table
+    // as it was. The copy owns none of the table's record locks (`FdTable`'s
+    // `Clone`), so closing in it releases none of them.
+    let cur = current();
+    let mut ft = cur.files();
+    let unshared = flags & CLOSE_RANGE_UNSHARE != 0
+        && cur.files_shared.load(core::sync::atomic::Ordering::Acquire)
+        && ft.read().shared();
+    if unshared {
+        let copy = ft.read().try_clone()?;
+        ft = Arc::try_new(crate::sync::LazyBrRwLock::new(copy)).map_err(|_| ENOMEM)?;
+        let old = cur.set_files(ft.clone());
+        old.read().detach();
+        drop(old);
+        cur.files_shared.store(false, core::sync::atomic::Ordering::Release);
+    }
     let mut closed = Vec::new();
-    {
+    let owner = {
         let mut t = ft.lock();
         let end = (last as usize).min(t.fds.len().saturating_sub(1));
         for fd in first as usize..=end {
@@ -251,10 +269,10 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
                 closed.push(e);
             }
         }
-    }
-    let pid = current().pid();
+        t.posix_owner.owner()
+    };
     for e in closed {
-        fs::locks::release_posix_on_close(pid, e.file.inode_key());
+        fs::locks::release_posix_on_close(owner, e.file.inode_key());
         drop(e);
     }
     Ok(0)

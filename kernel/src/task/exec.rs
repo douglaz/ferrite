@@ -258,7 +258,19 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     drop(old);
     process::release_vfork(&cur);
     // unshare and close-on-exec the fd table
-    let ft = { let f = cur.files(); let t = f.lock().clone(); t };
+    let ft = {
+        // The threads killed above left the table before they left `threads`, so only
+        // other processes' tasks are left in its task count below.
+        let f = cur.files();
+        let mut g = f.lock();
+        let mut t = g.clone();
+        // A table no other process shares stays the same table across exec on Linux
+        // (`unshare_files()` copies only a shared one), keeping its record locks: the
+        // copy takes over its lock owner.
+        if !g.shared() { core::mem::swap(&mut t.posix_owner, &mut g.posix_owner); }
+        g.detach();
+        t
+    };
     let mut ft = ft;
     ft.close_on_exec();
     drop(cur.set_files(Arc::new(crate::sync::LazyBrRwLock::new(ft))));
