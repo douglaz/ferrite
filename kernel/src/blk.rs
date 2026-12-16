@@ -8,7 +8,7 @@ use core::any::Any;
 use crate::errno::*;
 use crate::fs::{self, dev::mkdev, File, Inode, IoBuf, IoSrc, Stat, S_IFBLK};
 use crate::mm::{p2v, uaccess};
-use crate::sync::SpinLock;
+use crate::sync::{SleepMutex, SpinLock};
 
 const BLKGETSIZE: u32 = 0x1260;
 const BLKSSZGET: u32 = 0x1268;
@@ -147,6 +147,11 @@ fn part_dev_name(parent_name: &str, part_num: u64) -> String {
 
 struct BlkInode {
     dev: Arc<dyn BlockDevice>,
+    /// One per disk, shared with its partitions' nodes. Held across the read and the
+    /// write of each piece of a write: a write that does not cover whole blocks reads
+    /// them and writes them back with its bytes in, and another write to those blocks
+    /// in between would be lost.
+    write_lock: Arc<SleepMutex<()>>,
     major: u64,
     minor: u64,
     ino: u64,
@@ -199,6 +204,7 @@ impl Inode for BlkInode {
         let max_chunk = (256 * 1024).max(bs as usize);
         let mut done = 0usize;
         let mut kbuf = vec![0u8; max_chunk.min(want + bs as usize * 2).max(bs as usize)];
+        let mut edge: Vec<u8> = Vec::new();
         while done < want {
             let cur_off = off + done as u64;
             let lba = cur_off / bs;
@@ -207,10 +213,26 @@ impl Inode for BlkInode {
             let nblks = ((in_blk + rem + bs as usize - 1) / bs as usize).min(kbuf.len() / bs as usize);
             let io_len = nblks * bs as usize;
             let copy = rem.min(io_len - in_blk);
-            if in_blk != 0 || (in_blk + copy) != io_len {
-                self.dev.read_blocks(lba, &mut kbuf[..io_len])?;
+            let end = in_blk + copy;
+            // The caller's bytes are copied before the lock is taken: the copy can fault,
+            // and a fault on a FUSE mapping waits for the FUSE server, which may itself
+            // write to this disk. Under the lock, the first and last block, if this piece
+            // covers them only in part, are read and their other bytes filled in.
+            src.get(done, &mut kbuf[in_blk..end])?;
+            let _write = self.write_lock.lock();
+            if in_blk != 0 {
+                edge.resize(bs as usize, 0);
+                self.dev.read_blocks(lba, &mut edge)?;
+                kbuf[..in_blk].copy_from_slice(&edge[..in_blk]);
             }
-            src.get(done, &mut kbuf[in_blk..in_blk + copy])?;
+            if end != io_len {
+                let last = io_len - bs as usize;
+                edge.resize(bs as usize, 0);
+                if in_blk == 0 || last != 0 {
+                    self.dev.read_blocks(lba + nblks as u64 - 1, &mut edge)?;
+                }
+                kbuf[end..io_len].copy_from_slice(&edge[end - last..]);
+            }
             self.dev.write_blocks(lba, &kbuf[..io_len])?;
             done += copy;
         }
@@ -261,9 +283,10 @@ pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
         .ok_or(ENXIO)
 }
 
-fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) {
+fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>, write_lock: &Arc<SleepMutex<()>>) {
     let inode = Arc::new(BlkInode {
         dev: dev.clone(),
+        write_lock: write_lock.clone(),
         major,
         minor,
         ino: fs::alloc_ino(),
@@ -278,7 +301,7 @@ fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice
 }
 
 /// Scan LBA 1 for a GPT header (`"EFI PART"`), falling back to LBA 0 MBR (`0x55AA`).
-fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn BlockDevice>) {
+fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn BlockDevice>, write_lock: &Arc<SleepMutex<()>>) {
     let bs = dev.block_size() as usize;
     let total = dev.num_blocks();
     if bs < 512 || total < 3 {
@@ -319,7 +342,7 @@ fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn Bl
                             name: format!("{} [GPT #{}]", dev.name(), part_num),
                         });
                         let pname = part_dev_name(dev_name, part_num);
-                        register_one(&pname, major, base_minor + part_num, pdev);
+                        register_one(&pname, major, base_minor + part_num, pdev, write_lock);
                     }
                 }
             }
@@ -371,15 +394,16 @@ fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn Bl
             name: format!("{} [MBR #{}]", dev.name(), part_num),
         });
         let pname = part_dev_name(dev_name, part_num);
-        register_one(&pname, major, base_minor + part_num, pdev);
+        register_one(&pname, major, base_minor + part_num, pdev, write_lock);
     }
 }
 
 /// Register a block device under an explicit `/dev/<name>` with `(major, minor)`,
 /// and automatically scan GPT / MBR partitions.
 pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) -> String {
-    register_one(dev_name, major, minor, dev.clone());
-    scan_partitions(dev_name, major, minor, &dev);
+    let write_lock = Arc::new(SleepMutex::new(()));
+    register_one(dev_name, major, minor, dev.clone(), &write_lock);
+    scan_partitions(dev_name, major, minor, &dev, &write_lock);
     String::from(dev_name)
 }
 
