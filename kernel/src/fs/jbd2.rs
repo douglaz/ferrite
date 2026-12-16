@@ -555,31 +555,39 @@ impl Journal {
     }
 
     /// Flush all deferred home-location writes (coalesced into contiguous runs)
-    /// and reset journal `s_start = 0` (clean).
+    /// and reset journal `s_start = 0` (clean). If a home write fails, every
+    /// deferred block is kept for the next checkpoint and the journal is left as is.
     pub fn checkpoint(&mut self) -> KResult<()> {
         if !self.uncheckpointed_home.is_empty() {
             let bs = self.block_size;
             let max_run_blks = ((256 * 1024) / bs).max(1);
             let entries: Vec<(u64, Vec<u8>)> = core::mem::take(&mut self.uncheckpointed_home).into_iter().collect();
-            let mut run_buf: Vec<u8> = Vec::new();
-            let mut i = 0usize;
-            while i < entries.len() {
-                let start_blk = entries[i].0;
-                let mut j = i + 1;
-                while j < entries.len() && entries[j].0 == start_blk + (j - i) as u64 && (j - i) < max_run_blks {
-                    j += 1;
-                }
-                if j == i + 1 {
-                    self.write_fs_block(start_blk, &entries[i].1)?;
-                } else {
-                    run_buf.clear();
-                    run_buf.reserve((j - i) * bs);
-                    for k in i..j {
-                        run_buf.extend_from_slice(&entries[k].1);
+            let written = (|| -> KResult<()> {
+                let mut run_buf: Vec<u8> = Vec::new();
+                let mut i = 0usize;
+                while i < entries.len() {
+                    let start_blk = entries[i].0;
+                    let mut j = i + 1;
+                    while j < entries.len() && entries[j].0 == start_blk + (j - i) as u64 && (j - i) < max_run_blks {
+                        j += 1;
                     }
-                    self.write_fs_block(start_blk, &run_buf)?;
+                    if j == i + 1 {
+                        self.write_fs_block(start_blk, &entries[i].1)?;
+                    } else {
+                        run_buf.clear();
+                        run_buf.reserve((j - i) * bs);
+                        for k in i..j {
+                            run_buf.extend_from_slice(&entries[k].1);
+                        }
+                        self.write_fs_block(start_blk, &run_buf)?;
+                    }
+                    i = j;
                 }
-                i = j;
+                Ok(())
+            })();
+            if let Err(e) = written {
+                self.uncheckpointed_home.extend(entries);
+                return Err(e);
             }
         }
         if self.start == 0 {

@@ -98,8 +98,9 @@ pub fn is_panic_safe() -> bool {
 
 /// Flush all mounted journaled ext4 filesystems (committing any open compound
 /// JBD2 transaction). When `clear_recover` is true (clean unmount / shutdown /
-/// reboot / kexec), also checkpoints the journal and clears `EXT4_INCOMPAT_RECOVER`
-/// in the superblock so Linux `e2fsck` sees a cleanly unmounted volume.
+/// reboot / kexec), also checkpoints the journal and, if the write-back and the
+/// checkpoint succeeded, clears `EXT4_INCOMPAT_RECOVER` in the superblock so Linux
+/// `e2fsck` sees a cleanly unmounted volume.
 /// Returns `true` if at least one writable ext4 filesystem was flushed.
 pub fn sync_all(clear_recover: bool) -> bool {
     let live: Vec<Arc<Ext4Fs>> = {
@@ -115,19 +116,34 @@ pub fn sync_all(clear_recover: bool) -> bool {
             fs.reclaim_orphans_locked();
         }
         let target = fs.dirty_gen.load(Ordering::Acquire);
-        let (committed, flushed_data_fua) = fs.flush_pending_locked(clear_recover).unwrap_or((false, false));
+        let pending = fs.flush_pending_locked(clear_recover);
+        let (committed, flushed_data_fua) = *pending.as_ref().unwrap_or(&(false, false));
         if clear_recover {
+            // Mark the volume clean only once the write-back and the checkpoint have
+            // succeeded; otherwise keep INCOMPAT_RECOVER so the journal is replayed.
+            let mut clean = pending.is_ok();
             if let Some(j) = fs.journal.lock().as_mut() {
-                if j.checkpoint().is_ok() {
+                if clean && j.checkpoint().is_ok() {
                     fs.tx.lock().committed_meta.clear();
+                } else {
+                    clean = false;
                 }
             }
-            if fs.recover_set.load(Ordering::Relaxed) {
-                if fs.set_incompat_recover(false).is_ok() {
-                    fs.recover_set.store(false, Ordering::Relaxed);
-                }
+            if clean {
+                // Forget the bit before clearing it: if the write or its flush fails, the
+                // disk may hold it cleared, so the next transaction must set it again.
+                // With the bit already clear, still flush: the write-back did not use FUA,
+                // and checkpointing an empty journal flushes nothing.
+                let res = if fs.recover_set.swap(false, Ordering::Relaxed) {
+                    fs.set_incompat_recover(false)
+                } else {
+                    fs.dev.flush()
+                };
+                clean = res.is_ok();
             }
-            fs.synced_gen.fetch_max(target, Ordering::Release);
+            if clean {
+                fs.synced_gen.fetch_max(target, Ordering::Release);
+            }
             flushed_any = true;
         } else if !committed && !flushed_data_fua {
             // Unflushed/streamed data with no pending metadata: single NVMe flush suffices
@@ -778,7 +794,9 @@ impl Ext4Fs {
         let sb = &mut blk_buf[sb_off..sb_off + 1024];
         let mut incompat = u32_le(sb, 96);
         let new_incompat = if enable { incompat | EXT4_INCOMPAT_RECOVER } else { incompat & !EXT4_INCOMPAT_RECOVER };
-        if new_incompat != incompat {
+        // Setting always writes and flushes: after a failed clear, the cached superblock
+        // can show the bit set while the disk holds it cleared.
+        if enable || new_incompat != incompat {
             incompat = new_incompat;
             put_u32(sb, 96, incompat);
             self.write_block_direct(sb_blk, &blk_buf)?;
