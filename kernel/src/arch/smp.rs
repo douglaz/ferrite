@@ -2,7 +2,7 @@
 //! - Shared per-CPU feature initialization (CR4, XCR0, PAT, TSC_AUX, syscall MSRs,
 //!   CPUID 0x1A hybrid core type, TSC_ADJUST skew check).
 //! - 16-bit -> 32-bit -> 64-bit low-memory AP trampoline at physical 0x8000.
-//! - INIT-SIPI-SIPI via x2APIC ICR bringing all APs online into idle halt.
+//! - INIT-SIPI-SIPI via the local APIC's ICR bringing all APs online into idle halt.
 //! - Panic NMI stop-other-CPUs support.
 use alloc::boxed::Box;
 use core::arch::global_asm;
@@ -27,6 +27,7 @@ struct ApMailbox {
     percpu: u64,      // +40
     ist_base: u64,    // +48
     kernel_pml4: u64, // +56
+    start: u64,       // +64
 }
 
 global_asm!(r#"
@@ -115,6 +116,7 @@ ap_high_trampoline:
     mov 32(%rbx), %rsi
     mov 40(%rbx), %rdx
     mov 48(%rbx), %rcx
+    mov 64(%rbx), %r8
     xor %ebp, %ebp
     call ap_rust_entry
 1:  cli
@@ -136,6 +138,14 @@ static P_CORE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static E_CORE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static HAS_MWAIT: AtomicBool = AtomicBool::new(false);
 static AP_ACK: AtomicU32 = AtomicU32::new(0);
+/// Where each AP's start stands, by its place in the list of APs to start (not its CPU number, which an AP that
+/// never answers leaves to the next one). One compare-and-swap away from `AP_PENDING` settles it: the AP's own,
+/// before it counts itself in `ONLINE_CPUS`, or the BSP's, before it gives up and resets the AP. So a counted CPU
+/// is never reset and a reset one is never counted: a TLB shootdown waits for every counted CPU.
+static AP_START: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(AP_PENDING) }; MAX_CPUS];
+const AP_PENDING: u32 = 0;
+const AP_ONLINE: u32 = 1;
+const AP_ABORTED: u32 = 2;
 static SMP_SCHED_READY: AtomicBool = AtomicBool::new(false);
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static HAS_TSC_ADJUST: AtomicBool = AtomicBool::new(false);
@@ -199,7 +209,7 @@ fn detect_core_type() -> u8 {
 
 /// Unified per-CPU architectural initialization called on BOTH BSP and every AP:
 /// CR4 (FSGSBASE/PCIDE/OSXSAVE/SMEP/SMAP), XCR0, PAT, TSC_AUX, syscall MSRs,
-/// hybrid core type, and TSC_ADJUST consistency check.
+/// hybrid core type, and the BSP's TSC_ADJUST (`check_tsc_adjust` compares each AP's).
 pub fn init_cpu_local(cpu_id: u32) {
     let (_, _, c1, _) = cpu::cpuid(1, 0);
     let (_, b7, _, _) = cpu::cpuid(7, 0);
@@ -240,19 +250,24 @@ pub fn init_cpu_local(cpu_id: u32) {
             HAS_TSC_ADJUST.store(true, Ordering::Relaxed);
             BSP_TSC_ADJUST.store(unsafe { cpu::rdmsr(cpu::MSR_TSC_ADJUST) as i64 }, Ordering::Relaxed);
         }
-    } else if HAS_TSC_ADJUST.load(Ordering::Relaxed) {
-        let adj = unsafe { cpu::rdmsr(cpu::MSR_TSC_ADJUST) as i64 };
-        let bsp = BSP_TSC_ADJUST.load(Ordering::Relaxed);
-        if adj != bsp {
-            crate::println!("ferrite: smp: WARNING CPU {} TSC_ADJUST={} != BSP {}", cpu_id, adj, bsp);
-        }
+    }
+}
+
+/// Report an AP whose TSC_ADJUST is not the BSP's. Only once the AP is online: until then the BSP may reset it,
+/// and the console's lock would stay held.
+fn check_tsc_adjust(cpu_id: u32) {
+    if !HAS_TSC_ADJUST.load(Ordering::Relaxed) { return }
+    let adj = unsafe { cpu::rdmsr(cpu::MSR_TSC_ADJUST) as i64 };
+    let bsp = BSP_TSC_ADJUST.load(Ordering::Relaxed);
+    if adj != bsp {
+        crate::println!("ferrite: smp: WARNING CPU {} TSC_ADJUST={} != BSP {}", cpu_id, adj, bsp);
     }
 }
 
 /// Rust entry point for each Application Processor (running on its own 64 KiB
 /// boot stack with `kernel_pml4` loaded and interrupts disabled).
 #[unsafe(no_mangle)]
-extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base: u64) -> ! {
+extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base: u64, start: u64) -> ! {
     let pc = unsafe { &mut *(percpu_ptr as *mut gdt::PerCpu) };
     let df_top = ist_base + gdt::IST_STACK_SIZE as u64;
     let nmi_top = ist_base + (2 * gdt::IST_STACK_SIZE) as u64;
@@ -261,8 +276,14 @@ extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base
     trap::load();
     init_cpu_local(cpu_id as u32);
     crate::irq::init_local();
+    if AP_START[start as usize].compare_exchange(AP_PENDING, AP_ONLINE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // Too late: the BSP has given this CPU up, and its number may already be another's.
+        cpu::irq_disable();
+        loop { cpu::halt() }
+    }
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     AP_ACK.store(cpu_id as u32, Ordering::Release);
+    check_tsc_adjust(cpu_id as u32);
     // Keep IRQs disabled while waiting for BSP to install this AP's idle Task
     // and PerCpu::current, so no IRQ/trap can observe current == null.
     while !SMP_SCHED_READY.load(Ordering::Acquire) {
@@ -293,6 +314,11 @@ pub fn init(madt_apic_ids: &[u32]) {
     let mut nap = 0usize;
     for &id in madt_apic_ids {
         if id == bsp_apic { continue }
+        // Before it takes a slot or any interrupt is sent: its INIT would reset the CPU its low byte names.
+        if crate::irq::is_xapic() && id >= 0xff {
+            crate::println!("ferrite: smp: WARNING APIC {} skipped: xAPIC mode cannot address it", id);
+            continue;
+        }
         if aps[..nap].contains(&id) { continue }
         if nap + 1 >= MAX_CPUS { break }
         aps[nap] = id;
@@ -316,13 +342,17 @@ pub fn init(madt_apic_ids: &[u32]) {
 
     // Issue INIT IPI to all APs, then wait the Intel SDM 10 ms reset window once.
     for &apic_id in &aps[..nap] {
-        crate::irq::send_init_ipi(apic_id);
+        if !crate::irq::send_init_ipi(apic_id) {
+            crate::println!("ferrite: smp: WARNING APIC {}: INIT not confirmed", apic_id);
+        }
     }
     delay_us(10_000);
 
     // Start each AP sequentially with its own PerCpu, 64 KiB boot stack, and IST stacks.
+    // An AP that never answers takes no number: the numbers in use stay 0..online_cpus(), as the
+    // scheduler and the TLB shootdown assume.
     for (idx, &apic_id) in aps[..nap].iter().enumerate() {
-        let cpu_id = (idx + 1) as u32;
+        let cpu_id = online_cpus();
         let Some(stack_pfn) = frame::alloc_pages(4) else { panic!("ap stack") }; // 64 KiB
         let stack_top = p2v((stack_pfn as u64) << 12) + 65536;
         let Some(ist_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") }; // 3 x 16 KiB inside 64 KiB
@@ -342,26 +372,42 @@ pub fn init(madt_apic_ids: &[u32]) {
                 percpu: pc_ptr as u64,
                 ist_base,
                 kernel_pml4: kernel_pml4_pa,
+                start: idx as u64,
             });
         }
         AP_ACK.store(0, Ordering::Release);
         core::sync::atomic::fence(Ordering::SeqCst);
 
         // First SIPI + 200 us wait; send second SIPI if not yet online.
-        crate::irq::send_sipi(apic_id, TRAMPOLINE_PAGE);
+        // Whether a SIPI went out is not asked: one sent late and one never answered both end in the reset below.
+        let _ = crate::irq::send_sipi(apic_id, TRAMPOLINE_PAGE);
         let t0 = crate::time::now();
         while AP_ACK.load(Ordering::Acquire) != cpu_id && crate::time::now() - t0 < 200_000 {
             cpu::pause();
         }
         if AP_ACK.load(Ordering::Acquire) != cpu_id {
-            crate::irq::send_sipi(apic_id, TRAMPOLINE_PAGE);
+            let _ = crate::irq::send_sipi(apic_id, TRAMPOLINE_PAGE);
             let t1 = crate::time::now();
             while AP_ACK.load(Ordering::Acquire) != cpu_id && crate::time::now() - t1 < 100_000_000 {
                 cpu::pause();
             }
         }
         if AP_ACK.load(Ordering::Acquire) != cpu_id {
-            crate::println!("ferrite: smp: WARNING CPU {} (APIC {}) did not respond", cpu_id, apic_id);
+            if AP_START[idx].compare_exchange(AP_PENDING, AP_ABORTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                // Back to waiting for a SIPI, with the time to get there (10 ms, as above): it must not
+                // start later on the next CPU's mailbox.
+                let reset = crate::irq::send_init_ipi(apic_id);
+                crate::println!("ferrite: smp: WARNING CPU {} (APIC {}) did not respond", cpu_id, apic_id);
+                if !reset {
+                    // It may still start, at any time: the mailbox stays as it is, and no other CPU is started.
+                    crate::println!("ferrite: smp: WARNING APIC {}: reset not confirmed, the CPUs after it are left out", apic_id);
+                    break;
+                }
+                delay_us(10_000);
+            } else {
+                // It came online at the last moment and is a few instructions from saying so, interrupts off.
+                while AP_ACK.load(Ordering::Acquire) != cpu_id { cpu::pause() }
+            }
         }
     }
 
@@ -369,7 +415,7 @@ pub fn init(madt_apic_ids: &[u32]) {
     let total = (nap + 1) as u32;
     let (mut p_cores, mut e_cores, mut uniform) = (0u32, 0u32, 0u32);
     let (mut p_mask, mut e_mask) = (0u64, 0u64);
-    for i in 0..total as usize {
+    for i in 0..online as usize {
         let p = CPUS[i].load(Ordering::Acquire);
         if !p.is_null() {
             match unsafe { (*p).core_type } {
@@ -387,9 +433,9 @@ pub fn init(madt_apic_ids: &[u32]) {
             .find_map(|a| a.strip_prefix("ferrite.hybrid="))
             .and_then(|s| s.parse::<usize>().ok())
         {
-            if p_req > 0 && p_req < total as usize {
+            if p_req > 0 && p_req < online as usize {
                 uniform = 0;
-                for i in 0..total as usize {
+                for i in 0..online as usize {
                     let p = CPUS[i].load(Ordering::Acquire);
                     if !p.is_null() {
                         if i < p_req {

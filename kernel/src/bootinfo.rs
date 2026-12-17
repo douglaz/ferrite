@@ -135,7 +135,8 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
     bi
 }
 
-/// Minimal ACPI: find IOAPIC address and CPU APIC IDs from the MADT.
+/// Minimal ACPI: from the MADT, the CPUs' APIC IDs and the address of the IOAPIC that serves GSI 0 and up
+/// (the legacy interrupts; a machine can list more IOAPICs, for higher GSIs).
 pub fn madt(rsdp: u64) -> (u64, Vec<u32>) {
     let mut ioapic = 0xFEC0_0000;
     let mut cpus = Vec::new();
@@ -159,7 +160,7 @@ pub fn madt(rsdp: u64) -> (u64, Vec<u32>) {
                 if l == 0 { break }
                 match typ {
                     0 => if core::ptr::read_unaligned(t.add(off + 4) as *const u32) & 1 != 0 { cpus.push(*t.add(off + 3) as u32) },
-                    1 => ioapic = core::ptr::read_unaligned(t.add(off + 4) as *const u32) as u64,
+                    1 => if core::ptr::read_unaligned(t.add(off + 8) as *const u32) == 0 { ioapic = core::ptr::read_unaligned(t.add(off + 4) as *const u32) as u64 },
                     9 => if core::ptr::read_unaligned(t.add(off + 8) as *const u32) & 1 != 0 { cpus.push(core::ptr::read_unaligned(t.add(off + 4) as *const u32)) },
                     _ => {}
                 }

@@ -51,6 +51,7 @@ USERLAND=$(./scripts/fetch-userland.sh) && "$USERLAND/rootfs/mkrootfs.sh" build/
 
 # UEFI boot, bare-metal simulation, NVIDIA adapter, and self-hosting
 ./scripts/ovmf-boot.sh -m 4G --smp 4 build/cmp/tests.cpio
+./scripts/legacy-apic-smoke.sh               # vCPUs without x2APIC and/or the TSC-deadline timer
 ./scripts/bare-metal-smoke.sh
 ./scripts/nvdriver-smoke.sh
 STAGE2=1 ./scripts/selfhost.sh               # Compile the Ferrite release kernel inside Ferrite

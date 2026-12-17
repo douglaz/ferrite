@@ -1,4 +1,5 @@
-//! x2APIC (local), IOAPIC (device IRQs), TSC-deadline timer.
+//! Local APIC (x2APIC, or xAPIC where the CPU has no x2APIC), IOAPIC (device IRQs), and the local APIC's
+//! timer (TSC-deadline, or one-shot where the CPU has no TSC-deadline mode).
 use crate::arch::cpu::*;
 use crate::mm::paging;
 
@@ -14,6 +15,10 @@ const X2APIC_SVR: u32 = 0x80F;
 const X2APIC_ICR: u32 = 0x830;
 const X2APIC_LVT_TIMER: u32 = 0x832;
 const X2APIC_ID: u32 = 0x802;
+const X2APIC_ESR: u32 = 0x828;
+const X2APIC_TIMER_INIT: u32 = 0x838;
+const X2APIC_TIMER_CUR: u32 = 0x839;
+const X2APIC_TIMER_DIV: u32 = 0x83E;
 
 static mut IOAPIC: u64 = 0;
 /// 0 = off (bare metal or -kvm-pv-ipi), 1 = KVM PV IPI via Intel `vmcall`, 2 = AMD `vmmcall`.
@@ -33,32 +38,135 @@ fn detect_kvm_pv_ipi() {
     KVM_PV_IPI_MODE.store(mode, core::sync::atomic::Ordering::Release);
 }
 
-/// Local x2APIC setup shared by BSP and every AP (two-step xAPIC->x2APIC enable per Intel SDM).
-pub fn init_local() {
+/// The local APIC's registers: 0 = x2APIC, through MSRs; else xAPIC, through this mapping of their page.
+/// Enabling x2APIC on a CPU that does not report it (CPUID.1:ECX[21]) is a #GP, so the BSP chooses the mode
+/// once, before any register is used.
+static XAPIC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Timer counts per 2^20 TSC ticks in one-shot mode; 0 = the CPU has the TSC-deadline mode.
+static ONE_SHOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn xapic() -> u64 { XAPIC.load(core::sync::atomic::Ordering::Relaxed) }
+/// Whether the local APIC is in xAPIC mode, where an interrupt's destination has 8 bits and 0xff is every CPU.
+pub fn is_xapic() -> bool { xapic() != 0 }
+/// Write the local APIC register `msr`, named by its x2APIC MSR (its xAPIC offset is the low byte times 16).
+#[inline]
+fn lapic_w(msr: u32, v: u32) {
+    match xapic() {
+        0 => unsafe { wrmsr(msr, v as u64) },
+        base => unsafe { core::ptr::write_volatile((base + (((msr & 0xff) as u64) << 4)) as *mut u32, v) },
+    }
+}
+#[inline]
+fn lapic_r(msr: u32) -> u32 {
+    match xapic() {
+        0 => unsafe { rdmsr(msr) as u32 },
+        base => unsafe { core::ptr::read_volatile((base + (((msr & 0xff) as u64) << 4)) as *const u32) },
+    }
+}
+/// Send an interrupt command: `dest` is an APIC ID (ignored with a shorthand in `lo`). Whether it has left this
+/// CPU's local APIC; always so in x2APIC mode, which has no delivery status.
+#[inline]
+fn icr(dest: u32, lo: u32) -> bool {
+    if xapic() == 0 {
+        unsafe { wrmsr(X2APIC_ICR, ((dest as u64) << 32) | lo as u64) };
+        return true;
+    }
+    icr_xapic(dest, lo)
+}
+#[cold]
+fn icr_xapic(dest: u32, lo: u32) -> bool {
+    // A larger ID would reach the CPU its low byte names, or with 0xff all of them: nothing is sent
+    // (`smp::init` starts no such CPU, so nothing should get here).
+    if (lo >> 18) & 3 == 0 && dest >= 0xff {
+        static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::println!("irq: WARNING no interrupt sent to APIC {}: xAPIC mode cannot address it", dest);
+        }
+        return false;
+    }
+    // Two registers, the low one sending: nothing on this CPU may come between them, and the previous command must
+    // have left first (delivery status, bit 12). If it does not in time, neither register is written: that would
+    // change a command still being sent. The wait has a limit, since a panic sends from here too.
+    let irq = irq_save();
+    let idle = || (0..1_000_000).any(|_| { let left = lapic_r(X2APIC_ICR) & (1 << 12) == 0; if !left { pause() } left });
+    let sent = idle() && {
+        lapic_w(X2APIC_ICR + 1, dest << 24);
+        lapic_w(X2APIC_ICR, lo);
+        idle()
+    };
+    irq_restore(irq);
+    sent
+}
+
+/// Turn this CPU's local APIC on, in the chosen mode (two-step xAPIC->x2APIC enable per Intel SDM).
+fn enable_local() {
     unsafe {
         let mut base = rdmsr(MSR_APIC_BASE);
         if base & (1 << 11) == 0 {
             base |= 1 << 11;
             wrmsr(MSR_APIC_BASE, base);
         }
-        if base & (1 << 10) == 0 {
+        if xapic() == 0 && base & (1 << 10) == 0 {
             base |= 1 << 10;
             wrmsr(MSR_APIC_BASE, base);
         }
-        wrmsr(0x828, 0); // clear ESR
-        wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
+    }
+    lapic_w(X2APIC_ESR, 0); // clear ESR
+    lapic_w(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u32);
+}
+
+/// Local APIC setup shared by BSP and every AP.
+pub fn init_local() {
+    enable_local();
+    if ONE_SHOT.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        // one-shot mode, the timer clock divided by 16, disarmed until programmed
+        lapic_w(X2APIC_TIMER_DIV, 0b0011);
+        lapic_w(X2APIC_LVT_TIMER, TIMER_VEC as u32);
+        lapic_w(X2APIC_TIMER_INIT, 0);
+    } else {
         // TSC-deadline mode (deadline = 0 disarms the timer until programmed)
-        wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
-        wrmsr(MSR_TSC_DEADLINE, 0);
+        lapic_w(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u32);
+        // in xAPIC mode the write above is to memory, which WRMSR does not wait for (SDM 10.5.4)
+        if is_xapic() { x2apic_wrmsr_fence() }
+        unsafe { wrmsr(MSR_TSC_DEADLINE, 0) };
     }
 }
 
+/// The one-shot timer's rate, masked, against the TSC over 10 ms: counts per 2^20 TSC ticks. The TSC's own
+/// rate comes from CPUID or the PIT (`time::init`).
+fn calibrate_one_shot() -> u64 {
+    lapic_w(X2APIC_TIMER_DIV, 0b0011);
+    lapic_w(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u32);
+    lapic_w(X2APIC_TIMER_INIT, u32::MAX);
+    let (t0, c0) = (rdtsc(), lapic_r(X2APIC_TIMER_CUR));
+    let span = crate::time::tsc_khz() * 10;
+    while rdtsc() - t0 < span { pause() }
+    let (t1, c1) = (rdtsc(), lapic_r(X2APIC_TIMER_CUR));
+    lapic_w(X2APIC_TIMER_INIT, 0);
+    ((((c0 - c1) as u64) << 20) / (t1 - t0)).max(1)
+}
+
+/// `ioapic_phys`: the IOAPIC that serves the legacy interrupts (GSI 0 and up).
 pub fn init(ioapic_phys: u64) {
+    use core::sync::atomic::Ordering;
     unsafe {
         // mask the legacy 8259s
         outb(0x21, 0xff);
         outb(0xa1, 0xff);
+        let (_, _, c1, _) = cpuid(1, 0);
+        let base = rdmsr(MSR_APIC_BASE);
+        // Firmware that hands over in x2APIC mode is left there (xAPIC is not reachable from it directly).
+        if c1 & (1 << 21) == 0 && base & (1 << 10) == 0 {
+            XAPIC.store(paging::ioremap(base & 0x000f_ffff_ffff_f000, 0x1000, false), Ordering::Release);
+        }
+        if c1 & (1 << 24) == 0 {
+            enable_local();
+            ONE_SHOT.store(calibrate_one_shot(), Ordering::Release);
+        }
         init_local();
+        crate::println!("irq: {} mode, {} timer", if is_xapic() { "xAPIC" } else { "x2APIC" },
+            if ONE_SHOT.load(Ordering::Relaxed) != 0 { "one-shot" } else { "TSC-deadline" });
         detect_kvm_pv_ipi();
         IOAPIC = paging::ioremap(ioapic_phys, 0x20, false);
         let n = ((ioapic_read(1) >> 16) & 0xff) + 1;
@@ -66,16 +174,14 @@ pub fn init(ioapic_phys: u64) {
     }
 }
 
-pub fn apic_id() -> u32 { unsafe { rdmsr(X2APIC_ID) as u32 } }
+pub fn apic_id() -> u32 { let id = lapic_r(X2APIC_ID); if is_xapic() { id >> 24 } else { id } }
 
-/// Send an INIT IPI (assert) to `apic_id` via x2APIC ICR.
-pub fn send_init_ipi(apic_id: u32) {
-    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b101 << 8) | (1 << 14)) }
-}
-/// Send a Startup IPI (SIPI) to `apic_id` starting at physical page `page << 12`.
-pub fn send_sipi(apic_id: u32, page: u8) {
-    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b110 << 8) | (1 << 14) | page as u64) }
-}
+/// Send an INIT IPI (assert) to `apic_id` via the ICR. False: it may not have been sent, or not yet.
+#[must_use]
+pub fn send_init_ipi(apic_id: u32) -> bool { icr(apic_id, (0b101 << 8) | (1 << 14)) }
+/// Send a Startup IPI (SIPI) to `apic_id` starting at physical page `page << 12`. False as for `send_init_ipi`.
+#[must_use]
+pub fn send_sipi(apic_id: u32, page: u8) -> bool { icr(apic_id, (0b110 << 8) | (1 << 14) | page as u32) }
 /// Intel SDM Vol 3A §10.12.9: `WRMSR` to x2APIC ICR (0x830) is weakly ordered
 /// and NOT a serializing instruction. Issue `mfence; lfence` (Linux
 /// `weak_wrmsr_fence()`) so all prior memory stores (e.g. page-table updates
@@ -90,11 +196,11 @@ fn x2apic_wrmsr_fence() {
 #[inline]
 pub fn send_ipi(apic_id: u32, vec: u8) {
     x2apic_wrmsr_fence();
-    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (1 << 14) | vec as u64) }
+    icr(apic_id, (1 << 14) | vec as u32);
 }
 /// Send a fixed-delivery IPI of `vec` to every logical CPU in `cpu_mask`.
 /// Uses KVM paravirtualized `KVM_HC_SEND_IPI` (single hypercall for all targets)
-/// when running under KVM with PV IPIs enabled, falling back to per-CPU x2APIC ICR.
+/// when running under KVM with PV IPIs enabled, falling back to the ICR, one CPU at a time.
 #[inline]
 pub fn send_ipi_mask(cpu_mask: u64, vec: u8) {
     let mode = KVM_PV_IPI_MODE.load(core::sync::atomic::Ordering::Relaxed);
@@ -156,19 +262,19 @@ pub fn send_ipi_mask(cpu_mask: u64, vec: u8) {
     while m != 0 {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
-        unsafe { wrmsr(X2APIC_ICR, ((crate::arch::smp::apic_id_of(c) as u64) << 32) | (1 << 14) | vec as u64) };
+        icr(crate::arch::smp::apic_id_of(c), (1 << 14) | vec as u32);
     }
 }
 /// Send an NMI to all other CPUs (used by panic to freeze the system).
 pub fn send_nmi_others() {
     x2apic_wrmsr_fence();
     // Shorthand 0b11 = all excluding self, delivery mode 0b100 = NMI, level = assert
-    unsafe { wrmsr(X2APIC_ICR, (0b11 << 18) | (0b100 << 8) | (1 << 14)) }
+    icr(0, (0b11 << 18) | (0b100 << 8) | (1 << 14));
 }
 /// Send a targeted NMI to a specific CPU's APIC ID (used by the hard-lockup watchdog).
 pub fn send_nmi(apic_id: u32) {
     x2apic_wrmsr_fence();
-    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b100 << 8) | (1 << 14)) }
+    icr(apic_id, (0b100 << 8) | (1 << 14));
 }
 
 unsafe fn ioapic_read(reg: u32) -> u32 {
@@ -195,9 +301,19 @@ pub fn route(gsi: u32) {
 }
 
 #[inline]
-pub fn eoi() { unsafe { wrmsr(X2APIC_EOI, 0) } }
+pub fn eoi() { lapic_w(X2APIC_EOI, 0) }
 
-pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
+/// Arm this CPU's timer for TSC value `tsc`. In one-shot mode a deadline beyond the 32-bit count fires
+/// early, which the caller allows (it finds nothing due and arms the rest).
+pub fn set_deadline(tsc: u64) {
+    match ONE_SHOT.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) },
+        rate => {
+            let ticks = tsc.saturating_sub(rdtsc()) as u128;
+            lapic_w(X2APIC_TIMER_INIT, ((ticks * rate as u128) >> 20).clamp(1, u32::MAX as u128) as u32);
+        }
+    }
+}
 
 /// MSI/MSI-X vectors: 56..=127 (32..=55 belong to the IOAPIC's 24 GSIs).
 pub const MSI_FIRST: u8 = 56;
@@ -257,8 +373,8 @@ pub fn quiesce_all() {
     unsafe {
         outb(0x21, 0xff);
         outb(0xa1, 0xff);
-        wrmsr(MSR_TSC_DEADLINE, 0);
-        wrmsr(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u64);
+        if ONE_SHOT.load(core::sync::atomic::Ordering::Relaxed) != 0 { lapic_w(X2APIC_TIMER_INIT, 0) } else { wrmsr(MSR_TSC_DEADLINE, 0) }
+        lapic_w(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u32);
         if IOAPIC != 0 {
             let n = ((ioapic_read(1) >> 16) & 0xff) + 1;
             for i in 0..n { ioapic_write(0x10 + 2 * i, 1 << 16); }
