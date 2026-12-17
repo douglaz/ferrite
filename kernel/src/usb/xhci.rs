@@ -177,8 +177,8 @@ struct XhciInner {
     dcbaa_va: *mut u64,
     slots: Vec<Option<Box<SlotState>>>,
     cmd_res: CmdResult,
-    /// While `ep_cmd` waits: its command TRB, the only one whose completion is taken.
-    cmd_only: Option<u64>,
+    /// The TRB of the last command posted: only its completion sets `cmd_res`.
+    cmd_trb: u64,
     // Pending synchronous transfer completion indexed by (slot, dci)
     sync_wait: Option<(u8, u8)>,
     /// The TRBs of the transfer waited for: only an event for one of them completes it.
@@ -266,6 +266,13 @@ impl XhciInner {
         w32(self.db + (slot as u64) * 4, target);
     }
 
+    /// Post a command for `wait_cmd`. The caller holds `cmd_lock`.
+    fn post_cmd(&mut self, param: u64, control: u32) {
+        self.cmd_res.done = false;
+        self.cmd_trb = self.cmd_ring.push(param, 0, control);
+        self.ring_db(0, 0);
+    }
+
     fn arm_intr_trb(&mut self, slot: u8, dci: u8, dma_pa: u64, max_pkt: u16) {
         if let Some(Some(st)) = self.slots.get_mut(slot as usize) {
             if let Some(ring) = st.rings[dci as usize].as_mut() {
@@ -300,7 +307,8 @@ impl XhciInner {
             match trb_type {
                 EV_CMD_COMP => {
                     let slot = ((trb.control >> 24) & 0xff) as u8;
-                    if self.cmd_only.is_none_or(|pa| pa == trb.param) {
+                    // Anything else is a late completion of a command that timed out.
+                    if trb.param == self.cmd_trb {
                         self.cmd_res = CmdResult { done: true, cc, slot };
                     }
                 }
@@ -525,12 +533,7 @@ impl Xhci {
 
     pub fn enable_slot(&self) -> Option<u8> {
         let _cl = self.cmd_lock.lock();
-        {
-            let mut g = self.inner.lock();
-            g.cmd_res.done = false;
-            g.cmd_ring.push(0, 0, TRB_ENABLE_SLOT << 10);
-            g.ring_db(0, 0);
-        }
+        self.inner.lock().post_cmd(0, TRB_ENABLE_SLOT << 10);
         match self.wait_cmd(500) {
             Some((CC_SUCCESS, slot)) if slot > 0 => Some(slot),
             Some((cc, slot)) => {
@@ -580,9 +583,7 @@ impl Xhci {
                 }
             }
             g.async_eps.retain(|e| e.slot != slot);
-            g.cmd_res.done = false;
-            g.cmd_ring.push(0, 0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
-            g.ring_db(0, 0);
+            g.post_cmd(0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
         }
         let _ = self.wait_cmd(500);
         let old_state = {
@@ -675,9 +676,7 @@ impl Xhci {
                 g.slots.resize_with(slot as usize + 1, || None);
             }
             g.slots[slot as usize] = Some(st);
-            g.cmd_res.done = false;
-            g.cmd_ring.push(in_pa, 0, (TRB_ADDRESS_DEV << 10) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
+            g.post_cmd(in_pa, (TRB_ADDRESS_DEV << 10) | ((slot as u32) << 24));
         }
         match self.wait_cmd(500) {
             Some((CC_SUCCESS, _)) => true,
@@ -720,9 +719,7 @@ impl Xhci {
                 sc.add(1).write_volatile(dw1);
                 sc.add(2).write_volatile(dw2);
             }
-            g.cmd_res.done = false;
-            g.cmd_ring.push(in_pa, 0, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
+            g.post_cmd(in_pa, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
         }
         matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
     }
@@ -755,9 +752,7 @@ impl Xhci {
                 let dw1 = ep0.add(1).read_volatile();
                 ep0.add(1).write_volatile((dw1 & 0x0000_ffff) | ((mps as u32) << 16));
             }
-            g.cmd_res.done = false;
-            g.cmd_ring.push(in_pa, 0, (TRB_EVAL_CTX << 10) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
+            g.post_cmd(in_pa, (TRB_EVAL_CTX << 10) | ((slot as u32) << 24));
         }
         matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
     }
@@ -827,12 +822,7 @@ impl Xhci {
 
     /// Internal Reset Endpoint + Set TR Dequeue helper when caller already holds `self.cmd_lock`.
     fn reset_ep_locked_cmd(&self, slot: u8, dci: u8) -> bool {
-        {
-            let mut g = self.inner.lock();
-            g.cmd_res.done = false;
-            g.cmd_ring.push(0, 0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
-        }
+        self.inner.lock().post_cmd(0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
         if !matches!(self.wait_cmd(250), Some((CC_SUCCESS, _))) { return false }
         self.skip_ring(slot, dci)
     }
@@ -849,19 +839,10 @@ impl Xhci {
         self.ep_cmd(TRB_SET_TR_DEQ, deq, slot, dci) == Some(CC_SUCCESS)
     }
 
-    /// Send an endpoint command and wait for its own completion: a late one of an earlier command
-    /// that timed out does not count. The caller holds `cmd_lock`.
+    /// Send an endpoint command and wait for its completion. The caller holds `cmd_lock`.
     fn ep_cmd(&self, trb_type: u32, param: u64, slot: u8, dci: u8) -> Option<u8> {
-        {
-            let mut g = self.inner.lock();
-            g.cmd_res.done = false;
-            let pa = g.cmd_ring.push(param, 0, (trb_type << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-            g.cmd_only = Some(pa);
-            g.ring_db(0, 0);
-        }
-        let r = self.wait_cmd(500);
-        self.inner.lock().cmd_only = None;
-        r.map(|(cc, _)| cc)
+        self.inner.lock().post_cmd(param, (trb_type << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+        self.wait_cmd(500).map(|(cc, _)| cc)
     }
 
     /// Take the transfer that timed out on (`slot`, `dci`) back from the controller, so that its
@@ -953,9 +934,7 @@ impl Xhci {
                 ep.add(4).write_volatile(avg_trb | (max_esit << 16));
             }
             old_ring_pa = st.rings[dci as usize].replace(ring).map(|r| r.pa);
-            g.cmd_res.done = false;
-            g.cmd_ring.push(in_pa, 0, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
+            g.post_cmd(in_pa, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
         }
         let ok = matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)));
         if let Some(pa) = old_ring_pa {
@@ -968,12 +947,7 @@ impl Xhci {
     pub fn stop_endpoint(&self, slot: u8, dci: u8) -> bool {
         if dci < 2 || dci >= 32 { return false }
         let _cl = self.cmd_lock.lock();
-        {
-            let mut g = self.inner.lock();
-            g.cmd_res.done = false;
-            g.cmd_ring.push(0, 0, (TRB_STOP_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
-        }
+        self.inner.lock().post_cmd(0, (TRB_STOP_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
         matches!(self.wait_cmd(250), Some((CC_SUCCESS | 19, _))) // 19 = Context State Error (already stopped)
     }
 
@@ -1046,12 +1020,7 @@ impl Xhci {
     /// Reset a stalled endpoint and advance its dequeue pointer so recovery works cleanly.
     pub fn reset_endpoint(&self, slot: u8, dci: u8) -> bool {
         let _cl = self.cmd_lock.lock();
-        {
-            let mut g = self.inner.lock();
-            g.cmd_res.done = false;
-            g.cmd_ring.push(0, 0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
-        }
+        self.inner.lock().post_cmd(0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
         if !matches!(self.wait_cmd(500), Some((CC_SUCCESS, _))) { return false }
         self.skip_ring(slot, dci)
     }
@@ -1269,7 +1238,7 @@ pub fn init() -> Option<Arc<Xhci>> {
             dcbaa_va,
             slots: Vec::new(),
             cmd_res: CmdResult { done: false, cc: 0, slot: 0 },
-            cmd_only: None,
+            cmd_trb: 0,
             sync_wait: None,
             sync_td: Vec::new(),
             sync_res: XferResult { done: false, cc: 0, residual: 0 },
