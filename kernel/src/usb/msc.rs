@@ -2,7 +2,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::blk::{self, BlockDevice};
 use crate::errno::*;
 use crate::sync::SpinLock;
@@ -23,10 +23,31 @@ struct UsbMsc {
     num_blocks: u64,
     tag: AtomicU32,
     io_lock: SpinLock<()>,
+    /// The device reports bogus CSW residues (see `scsi_cmd`): they are ignored.
+    ignore_residue: AtomicBool,
 }
 
 impl UsbMsc {
-    fn scsi_cmd(&self, cdb: &[u8], data_in: bool, data: &mut [u8]) -> KResult<usize> {
+    /// Clear a halted bulk endpoint on both sides (Bulk-Only Transport §6.7.2): Reset Endpoint
+    /// and Set TR Dequeue Pointer on the controller, then CLEAR_FEATURE(ENDPOINT_HALT) to the
+    /// device, which answers STALL on that endpoint until it gets one. Both ends then start
+    /// again from data toggle 0. False when the controller's endpoint was not halted, as after a
+    /// timeout: nothing is sent then. A device that refuses the request is not an error here:
+    /// if its endpoint is still halted, the next transfer on it fails.
+    fn clear_halt(&self, dci: u8) -> bool {
+        if !self.xhci.reset_endpoint(self.slot, dci) { return false }
+        let ep_addr = (dci >> 1) | if dci & 1 != 0 { 0x80 } else { 0 };
+        let setup = [0x02, 0x01, 0, 0, ep_addr, 0, 0, 0];
+        let _ = self.xhci.control_xfer(self.slot, setup, false, &mut []);
+        true
+    }
+
+    /// One Bulk-Only command: CBW, data phase (if any), CSW. Success needs good status and
+    /// a data phase that agrees with it. With `exact` the whole transfer must have moved
+    /// (residue 0), as READ, WRITE and READ CAPACITY need; without it the device may return
+    /// less than asked (INQUIRY, REQUEST SENSE). Returns the number of valid bytes: the
+    /// transfer length less the residue, or the bytes moved where residues are ignored.
+    fn scsi_cmd(&self, cdb: &[u8], data_in: bool, data: &mut [u8], exact: bool) -> KResult<usize> {
         let _g = self.io_lock.lock();
         let tag = self.tag.fetch_add(1, Ordering::Relaxed) + 1;
         let mut cbw = [0u8; 31];
@@ -38,29 +59,58 @@ impl UsbMsc {
         cbw[14] = cdb.len().min(16) as u8;
         cbw[15..15 + cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
 
-        self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw).map_err(|_| EIO)?;
+        if self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw) != Ok(cbw.len()) {
+            return Err(EIO);
+        }
         let mut got = 0usize;
+        let mut data_ok = true;
         if !data.is_empty() {
-            match self.xhci.bulk_xfer(self.slot, if data_in { self.in_dci } else { self.out_dci }, data_in, data) {
+            let dci = if data_in { self.in_dci } else { self.out_dci };
+            match self.xhci.bulk_xfer(self.slot, dci, data_in, data) {
                 Ok(n) => got = n,
                 Err(_) => {
-                    let dci = if data_in { self.in_dci } else { self.out_dci };
-                    self.xhci.reset_endpoint(self.slot, dci);
+                    // Clear the halt, then still read the CSW: the device sends it before it
+                    // takes another command. The command has failed whatever its status says.
+                    data_ok = false;
+                    self.clear_halt(dci);
                 }
             }
         }
         let mut csw = [0u8; 13];
-        if self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw).is_err() {
-            self.xhci.reset_endpoint(self.slot, self.in_dci);
-            self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw).map_err(|_| EIO)?;
-        }
+        let csw_len = match self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw) {
+            Ok(n) => n,
+            // A STALL in place of the CSW (a device may halt Bulk-In after a short data phase):
+            // clear it and read the CSW once more.
+            Err(_) if self.clear_halt(self.in_dci) => {
+                self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw).map_err(|_| EIO)?
+            }
+            Err(_) => return Err(EIO),
+        };
         let sig = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
         let rtag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
+        let mut residue = u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]) as usize;
         let status = csw[12];
-        if sig != CSW_SIG || rtag != tag || status != 0 {
+        let len = data.len();
+        if csw_len != csw.len() || sig != CSW_SIG || rtag != tag {
             return Err(EIO);
         }
-        Ok(got)
+        // A device that sends all of INQUIRY or READ CAPACITY(10) with good status and still
+        // reports a residue makes its residues up: ignore them from then on, as Linux does.
+        if residue != 0 && status == 0 && data_ok && got == len && matches!((cdb[0], len), (0x12, 36) | (0x25, 8)) {
+            if !self.ignore_residue.swap(true, Ordering::Relaxed) {
+                crate::println!("usb-msc: slot {}: bogus CSW residue, residues ignored", self.slot);
+            }
+        }
+        // What the data phase moved counts then: a short REQUEST SENSE is still a valid one.
+        if self.ignore_residue.load(Ordering::Relaxed) { residue = len - got }
+        if status != 0 || residue > len {
+            return Err(EIO);
+        }
+        // Good status: the device must have moved at least the bytes it reports as valid.
+        if !data_ok || got < len - residue || (exact && residue != 0) {
+            return Err(EIO);
+        }
+        Ok(len - residue)
     }
 }
 
@@ -81,7 +131,7 @@ impl BlockDevice for UsbMsc {
             cdb[2..6].copy_from_slice(&(cur_lba as u32).to_be_bytes());
             cdb[7..9].copy_from_slice(&cnt.to_be_bytes());
             let bytes = (cnt as usize) * bs;
-            self.scsi_cmd(&cdb, true, &mut buf[off..off + bytes])?;
+            self.scsi_cmd(&cdb, true, &mut buf[off..off + bytes], true)?;
             cur_lba += cnt as u64;
             off += bytes;
             rem -= cnt as usize;
@@ -103,7 +153,7 @@ impl BlockDevice for UsbMsc {
             cdb[0] = 0x2A; // WRITE(10)
             cdb[2..6].copy_from_slice(&(cur_lba as u32).to_be_bytes());
             cdb[7..9].copy_from_slice(&cnt.to_be_bytes());
-            self.scsi_cmd(&cdb, false, &mut scratch[..bytes])?;
+            self.scsi_cmd(&cdb, false, &mut scratch[..bytes], true)?;
             cur_lba += cnt as u64;
             off += bytes;
             rem -= cnt as usize;
@@ -143,13 +193,14 @@ pub fn attach(
         num_blocks: 0,
         tag: AtomicU32::new(0),
         io_lock: SpinLock::new(()),
+        ignore_residue: AtomicBool::new(false),
     };
 
     // SCSI INQUIRY (36 bytes)
     let mut inq = [0u8; 36];
     let inq_cdb = [0x12, 0, 0, 0, 36, 0];
     let mut label = product_name;
-    if tmp.scsi_cmd(&inq_cdb, true, &mut inq).is_ok() {
+    if tmp.scsi_cmd(&inq_cdb, true, &mut inq, false).is_ok() {
         let vend = core::str::from_utf8(&inq[8..16]).unwrap_or("").trim();
         let prod = core::str::from_utf8(&inq[16..32]).unwrap_or("").trim();
         if !prod.is_empty() {
@@ -159,15 +210,15 @@ pub fn attach(
 
     // SCSI TEST UNIT READY (retry once with REQUEST SENSE to clear Unit Attention)
     let tur = [0x00u8; 6];
-    if tmp.scsi_cmd(&tur, true, &mut []).is_err() {
+    if tmp.scsi_cmd(&tur, true, &mut [], true).is_err() {
         let mut sense = [0u8; 18];
-        let _ = tmp.scsi_cmd(&[0x03, 0, 0, 0, 18, 0], true, &mut sense);
-        let _ = tmp.scsi_cmd(&tur, true, &mut []);
+        let _ = tmp.scsi_cmd(&[0x03, 0, 0, 0, 18, 0], true, &mut sense, false);
+        let _ = tmp.scsi_cmd(&tur, true, &mut [], true);
     }
 
     // SCSI READ CAPACITY (10)
     let mut cap = [0u8; 8];
-    if tmp.scsi_cmd(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut cap).is_err() {
+    if tmp.scsi_cmd(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut cap, true).is_err() {
         crate::println!("usb-msc: READ_CAPACITY_10 failed on slot {}", slot);
         return;
     }
@@ -190,6 +241,7 @@ pub fn attach(
         num_blocks: last_lba + 1,
         tag: AtomicU32::new(tmp.tag.load(Ordering::Relaxed)),
         io_lock: SpinLock::new(()),
+        ignore_residue: AtomicBool::new(tmp.ignore_residue.load(Ordering::Relaxed)),
     });
     blk::register(msc);
 }

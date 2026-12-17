@@ -159,6 +159,8 @@ struct XferResult {
     done: bool,
     cc: u8,
     residual: u32,
+    /// Which TRB of `sync_td` the event is for.
+    trb: usize,
 }
 
 struct XhciInner {
@@ -181,7 +183,7 @@ struct XhciInner {
     cmd_trb: u64,
     // Pending synchronous transfer completion indexed by (slot, dci)
     sync_wait: Option<(u8, u8)>,
-    /// The TRBs of the transfer waited for: only an event for one of them completes it.
+    /// The TRBs of the transfer waited for, in order: only an event for one of them completes it.
     sync_td: Vec<u64>,
     sync_res: XferResult,
     intr_eps: Vec<IntrEndpoint>,
@@ -318,8 +320,14 @@ impl XhciInner {
                     let residual = trb.status & 0x00ff_ffff;
                     if self.sync_wait == Some((slot, dci)) {
                         // Anything else is a late event of an earlier transfer on this endpoint.
-                        if self.sync_td.contains(&trb.param) {
-                            self.sync_res = XferResult { done: true, cc, residual };
+                        // A short packet before the last TRB of a bulk TD completes the TD with
+                        // an event for that TRB (ISP), and a controller may send a second one for
+                        // the last TRB (IOC), at once or later (xHCI 4.10.1.1.2). The first event
+                        // of the TD counts; one for an earlier TD's TRB is not this TD's.
+                        if !self.sync_res.done {
+                            if let Some(trb) = self.sync_td.iter().position(|&pa| pa == trb.param) {
+                                self.sync_res = XferResult { done: true, cc, residual, trb };
+                            }
                         }
                     } else if let Some(idx) = self.intr_eps.iter().position(|e| e.slot == slot && e.dci == dci) {
                         let (max_pkt, dma_pa, dma_va, cb) = {
@@ -435,7 +443,8 @@ impl Xhci {
         }
     }
 
-    fn wait_sync_xfer(&self, timeout_ms: u64) -> Option<(u8, u32)> {
+    /// Wait for the transfer in `sync_wait`: (completion code, residual, index of the TRB in `sync_td`).
+    fn wait_sync_xfer(&self, timeout_ms: u64) -> Option<(u8, u32, usize)> {
         let deadline = time::now() + timeout_ms * 1_000_000;
         let can_sleep = cpu::irqs_enabled() && self.use_irqs.load(Ordering::Acquire);
         loop {
@@ -443,7 +452,7 @@ impl Xhci {
                 let mut g = self.inner.lock();
                 let cbs = g.poll_events_locked(false);
                 if g.sync_res.done {
-                    let r = (g.sync_res.cc, g.sync_res.residual);
+                    let r = (g.sync_res.cc, g.sync_res.residual, g.sync_res.trb);
                     g.sync_res.done = false;
                     g.sync_wait = None;
                     drop(g);
@@ -795,7 +804,7 @@ impl Xhci {
         }
         let res = self.wait_sync_xfer(1000);
         let out = match res {
-            Some((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PKT => {
+            Some((cc, residual, _)) if cc == CC_SUCCESS || cc == CC_SHORT_PKT => {
                 let got = len.saturating_sub(residual as usize);
                 if let Some(pfn) = dma_pfn {
                     if data_in && got > 0 {
@@ -804,7 +813,7 @@ impl Xhci {
                 }
                 Ok(got)
             }
-            Some((cc, _)) => {
+            Some((cc, ..)) => {
                 // xHCI 1.2 §4.10.2.1: a STALL (6) or Transaction Error (4) transitions
                 // even EP0 (DCI 1) into Halted state. Reset EP0 + advance TR Dequeue so
                 // subsequent control transfers on this device never wedge.
@@ -1096,8 +1105,11 @@ impl Xhci {
                 g.ring_db(slot, dci as u32);
             }
             match self.wait_sync_xfer(2000) {
-                Some((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PKT => {
-                    let got = td_len.saturating_sub(residual as usize);
+                Some((cc, residual, trb)) if cc == CC_SUCCESS || cc == CC_SHORT_PKT => {
+                    // The residual counts from the end of the event's TRB, not of the TD: every
+                    // TRB before that one was filled (4096 bytes each), none after it was used.
+                    let trb_end = ((trb + 1) * 4096).min(td_len);
+                    let got = trb_end.saturating_sub(residual as usize);
                     if is_in && got > 0 {
                         let mut copied = 0usize;
                         for i in 0..td_pages {
@@ -1116,7 +1128,7 @@ impl Xhci {
                     done += got;
                     if cc == CC_SHORT_PKT || got < td_len { break }
                 }
-                Some((cc, _)) => { err_cc = Some(cc); break }
+                Some((cc, ..)) => { err_cc = Some(cc); break }
                 None => { idle = self.retire_xfer(slot, dci); err_cc = Some(0xfe); break }
             }
         }
@@ -1254,7 +1266,7 @@ pub fn init() -> Option<Arc<Xhci>> {
             cmd_trb: 0,
             sync_wait: None,
             sync_td: Vec::new(),
-            sync_res: XferResult { done: false, cc: 0, residual: 0 },
+            sync_res: XferResult { done: false, cc: 0, residual: 0, trb: 0 },
             intr_eps: Vec::new(),
             async_eps: Vec::new(),
         }),
