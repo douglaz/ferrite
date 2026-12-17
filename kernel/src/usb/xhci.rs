@@ -898,7 +898,7 @@ impl Xhci {
         let cerr: u32 = if is_isoch { 0 } else { 3 }; // xHCI 4.8.2: Isoch endpoints MUST use CErr=0
         let max_esit = if is_periodic { pkt_size * (max_burst + 1) } else { 0 };
         let avg_trb = if is_periodic { max_esit } else { 1024 };
-        let old_ring_pa: Option<u64>;
+        let old_ring: Option<Ring>;
         {
             let mut g = self.inner.lock();
             let csz = g.ctx_size;
@@ -933,14 +933,27 @@ impl Xhci {
                 ep.add(3).write_volatile((ring_pa >> 32) as u32);
                 ep.add(4).write_volatile(avg_trb | (max_esit << 16));
             }
-            old_ring_pa = st.rings[dci as usize].replace(ring).map(|r| r.pa);
+            old_ring = st.rings[dci as usize].replace(ring);
             g.post_cmd(in_pa, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
         }
-        let ok = matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)));
-        if let Some(pa) = old_ring_pa {
-            frame::put((pa >> 12) as usize);
+        match self.wait_cmd(500) {
+            Some((CC_SUCCESS, _)) => {
+                if let Some(old) = old_ring { frame::put((old.pa >> 12) as usize); }
+                true
+            }
+            // Refused: the controller changed nothing, so the endpoint still runs on the old ring
+            // if it had one. That ring goes back, and the new one, which it never took, is freed.
+            Some(_) => {
+                if let Some(Some(st)) = self.inner.lock().slots.get_mut(slot as usize) {
+                    st.rings[dci as usize] = old_ring;
+                    frame::put((ring_pa >> 12) as usize);
+                }
+                false
+            }
+            // No answer: the controller may use either ring, now or later, so the old one is never
+            // freed. The new one stays with the slot and is freed after Disable Slot.
+            None => false,
         }
-        ok
     }
 
     /// Stop an active endpoint (`TRB_STOP_EP`) so its DMA halts cleanly before teardown/reconfigure.
