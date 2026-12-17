@@ -71,7 +71,7 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
     if si.cmdline_paddr != 0 {
         let p = p2v(si.cmdline_paddr) as *const u8;
         let mut n = 0;
-        while unsafe { *p.add(n) } != 0 && n < 4096 { n += 1 }
+        while n < 4096 && unsafe { *p.add(n) } != 0 { n += 1 }
         unsafe {
             core::ptr::copy_nonoverlapping(p, core::ptr::addr_of_mut!(CMDLINE_BUF) as *mut u8, n);
             let slice = core::slice::from_raw_parts(core::ptr::addr_of!(CMDLINE_BUF) as *const u8, n);
