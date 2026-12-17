@@ -550,8 +550,7 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     let fp = get(sc + 184);
     if fp != 0 {
         let xs = super::xsave_size();
-        let mut area = core::mem::MaybeUninit::<FpuArea>::uninit();
-        let area = unsafe { &mut *area.as_mut_ptr() };
+        let mut area = FpuArea([0; super::XSAVE_MAX]);
         uaccess::copy_from_user(&mut area.0[..xs], fp)?;
         let magic1 = area.0.get(464..468).and_then(|s| s.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0);
         if magic1 != FP_XSTATE_MAGIC1 {
@@ -566,7 +565,7 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
         area.0[512..576].fill(0);
         area.0[512..520].copy_from_slice(&bv.to_ne_bytes());
         area.0[464..512].fill(0);
-        cur.restore_fpu_from(area);
+        cur.restore_fpu_from(&area);
     }
     let mask = get(8 + 40 + 256);
     cur.sig.lock().mask = mask & !UNBLOCKABLE;

@@ -195,10 +195,18 @@ pub fn copy_from_user_nofault(dst: &mut [u8], src: u64) -> bool {
 }
 
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> KResult<()> {
+    unsafe { copy_from_user_raw(dst.as_mut_ptr(), src, dst.len()) }
+}
+/// `copy_from_user` into memory that may be uninitialized, which no `&mut [u8]` may refer to.
+/// All `len` bytes at `dst` are initialized when this returns `Ok`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes.
+unsafe fn copy_from_user_raw(dst: *mut u8, src: u64, len: usize) -> KResult<()> {
     crate::sync::might_fault("copy_from_user");
-    check(src, dst.len())?;
-    if dst.is_empty() { return Ok(()) }
-    if unsafe { uaccess_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) } != 0 { return Err(EFAULT) }
+    check(src, len)?;
+    if len == 0 { return Ok(()) }
+    if unsafe { uaccess_copy(dst, src as *const u8, len) } != 0 { return Err(EFAULT) }
     Ok(())
 }
 pub fn copy_to_user(dst: u64, src: &[u8]) -> KResult<()> {
@@ -245,9 +253,10 @@ pub fn clear_user(dst: u64, len: usize) -> KResult<()> {
 
 pub fn read<T: Copy>(addr: u64) -> KResult<T> {
     let mut v = core::mem::MaybeUninit::<T>::uninit();
-    let b = unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, core::mem::size_of::<T>()) };
-    copy_from_user(b, addr)?;
-    Ok(unsafe { v.assume_init() })
+    unsafe {
+        copy_from_user_raw(v.as_mut_ptr() as *mut u8, addr, core::mem::size_of::<T>())?;
+        Ok(v.assume_init())
+    }
 }
 pub fn write<T: Copy>(addr: u64, v: &T) -> KResult<()> {
     let b = unsafe { core::slice::from_raw_parts(v as *const T as *const u8, core::mem::size_of::<T>()) };
@@ -265,23 +274,30 @@ pub fn cmpxchg32(addr: u64, expected: u32, new: u32) -> KResult<u32> {
 /// Read a NUL-terminated string into a caller-owned uninitialized stack buffer
 /// when <= 256 bytes, avoiding both heap allocation and stack copies.
 pub fn read_cstr_into<'a>(addr: u64, max: usize, storage: &'a mut core::mem::MaybeUninit<[u8; 256]>) -> KResult<alloc::borrow::Cow<'a, [u8]>> {
-    let buf: &'a mut [u8; 256] = unsafe { &mut *storage.as_mut_ptr() };
+    const CAP: usize = 256;
+    let p = storage.as_mut_ptr() as *mut u8;
     let to_page = 4096 - (addr & 4095) as usize;
     let first = to_page.min(64);
-    copy_from_user(&mut buf[..first], addr)?;
-    if let Some(z) = buf[..first].iter().position(|&b| b == 0) {
+    // Only the bytes copied so far are ever borrowed: the rest of `storage` is uninitialized.
+    let buf: &'a [u8] = unsafe {
+        copy_from_user_raw(p, addr, first)?;
+        core::slice::from_raw_parts(p, first)
+    };
+    if let Some(z) = buf.iter().position(|&b| b == 0) {
         return Ok(alloc::borrow::Cow::Borrowed(&buf[..z]));
     }
-    if first < to_page && first < buf.len() {
-        let more = to_page.min(buf.len()) - first;
-        copy_from_user(&mut buf[first..first + more], addr + first as u64)?;
-        if let Some(z) = buf[first..first + more].iter().position(|&b| b == 0) {
+    if first < to_page && first < CAP {
+        let n = to_page.min(CAP);
+        let buf: &'a [u8] = unsafe {
+            copy_from_user_raw(p.add(first), addr + first as u64, n - first)?;
+            core::slice::from_raw_parts(p, n)
+        };
+        if let Some(z) = buf[first..].iter().position(|&b| b == 0) {
             return Ok(alloc::borrow::Cow::Borrowed(&buf[..first + z]));
         }
-        let n = first + more;
-        return read_cstr_rest(addr + n as u64, &buf[..n], max).map(alloc::borrow::Cow::Owned);
+        return read_cstr_rest(addr + n as u64, buf, max).map(alloc::borrow::Cow::Owned);
     }
-    read_cstr_rest(addr + first as u64, &buf[..first], max).map(alloc::borrow::Cow::Owned)
+    read_cstr_rest(addr + first as u64, buf, max).map(alloc::borrow::Cow::Owned)
 }
 
 fn read_cstr_rest(mut a: u64, prefix: &[u8], max: usize) -> KResult<Vec<u8>> {

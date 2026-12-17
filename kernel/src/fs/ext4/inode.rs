@@ -1324,7 +1324,12 @@ impl Inode for Ext4Inode {
         let chunk_phys_base = heap_chunk.as_ref().map(|rc| rc.phys());
         let kbuf: &mut [u8] = match heap_chunk.as_mut() {
             Some(rc) => rc.as_mut_slice(),
-            None => unsafe { core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr() as *mut u8, rem_total) },
+            None => unsafe {
+                // Zero the part that is borrowed: a `&mut [u8]` may not refer to uninitialized bytes.
+                let p = stack_buf.as_mut_ptr() as *mut u8;
+                core::ptr::write_bytes(p, 0, rem_total);
+                core::slice::from_raw_parts_mut(p, rem_total)
+            },
         };
 
         while written < total {
