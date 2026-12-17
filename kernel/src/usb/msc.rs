@@ -10,6 +10,8 @@ use super::xhci::{Xhci, EP_BULK_IN, EP_BULK_OUT};
 
 const CBW_SIG: u32 = 0x4342_5355; // "USBC"
 const CSW_SIG: u32 = 0x5342_5355; // "USBS"
+/// Largest data phase of one READ or WRITE, whatever the block size.
+const MAX_XFER: usize = 64 * 1024;
 
 struct UsbMsc {
     xhci: Arc<Xhci>,
@@ -73,7 +75,7 @@ impl BlockDevice for UsbMsc {
         let mut cur_lba = lba;
         let mut off = 0usize;
         while rem > 0 {
-            let cnt = rem.min(128) as u16; // up to 64 KiB per SCSI READ(10)
+            let cnt = rem.min(MAX_XFER / bs) as u16; // up to 64 KiB per command
             let mut cdb = [0u8; 10];
             cdb[0] = 0x28; // READ(10)
             cdb[2..6].copy_from_slice(&(cur_lba as u32).to_be_bytes());
@@ -92,9 +94,9 @@ impl BlockDevice for UsbMsc {
         let mut rem = buf.len() / bs;
         let mut cur_lba = lba;
         let mut off = 0usize;
-        let mut scratch = alloc::vec![0u8; 64 * 1024];
+        let mut scratch = alloc::vec![0u8; MAX_XFER];
         while rem > 0 {
-            let cnt = rem.min(128) as u16;
+            let cnt = rem.min(MAX_XFER / bs) as u16;
             let bytes = (cnt as usize) * bs;
             scratch[..bytes].copy_from_slice(&buf[off..off + bytes]);
             let mut cdb = [0u8; 10];
@@ -170,7 +172,14 @@ pub fn attach(
         return;
     }
     let last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
-    let block_size = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]).max(512);
+    // 0 means 512, as in Linux's sd driver.
+    let block_size = match u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]) { 0 => 512, n => n };
+    // At least one block must fit in a command. Any such size will do for raw I/O, 520 bytes
+    // included; `read_pages_dma` checks for itself that a size divides 4096.
+    if !(512..=MAX_XFER).contains(&(block_size as usize)) {
+        crate::println!("usb-msc: unsupported block size {} on slot {}", block_size, slot);
+        return;
+    }
     let msc = Arc::new(UsbMsc {
         xhci: xhci.clone(),
         slot,
