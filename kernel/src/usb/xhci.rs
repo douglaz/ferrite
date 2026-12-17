@@ -34,6 +34,7 @@ pub const CC_SUCCESS: u8 = 1;
 pub const CC_USB_TX_ERR: u8 = 4;
 pub const CC_STALL: u8 = 6;
 pub const CC_SHORT_PKT: u8 = 13;
+const CC_CTX_STATE_ERR: u8 = 19;
 pub const CC_MISSED_SERVICE: u8 = 23;
 pub const CC_RING_UNDERRUN: u8 = 25;
 pub const CC_RING_OVERRUN: u8 = 26;
@@ -176,8 +177,12 @@ struct XhciInner {
     dcbaa_va: *mut u64,
     slots: Vec<Option<Box<SlotState>>>,
     cmd_res: CmdResult,
+    /// While `ep_cmd` waits: its command TRB, the only one whose completion is taken.
+    cmd_only: Option<u64>,
     // Pending synchronous transfer completion indexed by (slot, dci)
     sync_wait: Option<(u8, u8)>,
+    /// The TRBs of the transfer waited for: only an event for one of them completes it.
+    sync_td: Vec<u64>,
     sync_res: XferResult,
     intr_eps: Vec<IntrEndpoint>,
     async_eps: Vec<AsyncEndpoint>,
@@ -295,14 +300,19 @@ impl XhciInner {
             match trb_type {
                 EV_CMD_COMP => {
                     let slot = ((trb.control >> 24) & 0xff) as u8;
-                    self.cmd_res = CmdResult { done: true, cc, slot };
+                    if self.cmd_only.is_none_or(|pa| pa == trb.param) {
+                        self.cmd_res = CmdResult { done: true, cc, slot };
+                    }
                 }
                 EV_TRANSFER => {
                     let slot = ((trb.control >> 24) & 0xff) as u8;
                     let dci = ((trb.control >> 16) & 0x1f) as u8;
                     let residual = trb.status & 0x00ff_ffff;
                     if self.sync_wait == Some((slot, dci)) {
-                        self.sync_res = XferResult { done: true, cc, residual };
+                        // Anything else is a late event of an earlier transfer on this endpoint.
+                        if self.sync_td.contains(&trb.param) {
+                            self.sync_res = XferResult { done: true, cc, residual };
+                        }
                     } else if let Some(idx) = self.intr_eps.iter().position(|e| e.slot == slot && e.dci == dci) {
                         let (max_pkt, dma_pa, dma_va, cb) = {
                             let e = &self.intr_eps[idx];
@@ -765,6 +775,7 @@ impl Xhci {
         }
         {
             let mut g = self.inner.lock();
+            let g = &mut *g;
             let Some(Some(st)) = g.slots.get_mut(slot as usize) else {
                 if let Some(pfn) = dma_pfn { frame::put(pfn); }
                 return Err(0xff);
@@ -774,14 +785,16 @@ impl Xhci {
                 return Err(0xff);
             };
             let trt: u32 = if len == 0 { 0 } else if data_in { 3 } else { 2 };
-            ring.push(u64::from_le_bytes(setup), 8, (TRB_SETUP << 10) | (1 << 6) | (trt << 16));
-            if len > 0 {
+            let setup_trb = ring.push(u64::from_le_bytes(setup), 8, (TRB_SETUP << 10) | (1 << 6) | (trt << 16));
+            let data_trb = (len > 0).then(|| {
                 let dir = if data_in { 1u32 << 16 } else { 0 };
-                ring.push(dma_pa, len as u32, (TRB_DATA << 10) | dir);
-            }
+                ring.push(dma_pa, len as u32, (TRB_DATA << 10) | dir)
+            });
             let stat_dir = if len == 0 || !data_in { 1u32 << 16 } else { 0 };
-            ring.push(0, 0, (TRB_STATUS << 10) | (1 << 5) | stat_dir);
+            let status_trb = ring.push(0, 0, (TRB_STATUS << 10) | (1 << 5) | stat_dir);
             g.sync_res.done = false;
+            g.sync_td.clear();
+            g.sync_td.extend([setup_trb, status_trb].into_iter().chain(data_trb));
             g.sync_wait = Some((slot, 1));
             g.ring_db(slot, 1);
         }
@@ -807,7 +820,8 @@ impl Xhci {
             }
             None => Err(0xfe),
         };
-        if let Some(pfn) = dma_pfn { frame::put(pfn); }
+        let idle = res.is_some() || self.retire_xfer(slot, 1);
+        if let Some(pfn) = dma_pfn.filter(|_| idle) { frame::put(pfn); }
         out
     }
 
@@ -820,16 +834,61 @@ impl Xhci {
             g.ring_db(0, 0);
         }
         if !matches!(self.wait_cmd(250), Some((CC_SUCCESS, _))) { return false }
-        {
-            let mut g = self.inner.lock();
+        self.skip_ring(slot, dci)
+    }
+
+    /// Move a stopped endpoint's dequeue pointer past everything queued on its ring. The caller
+    /// holds `cmd_lock`.
+    fn skip_ring(&self, slot: u8, dci: u8) -> bool {
+        let deq = {
+            let g = self.inner.lock();
             let Some(Some(st)) = g.slots.get(slot as usize) else { return false };
             let Some(ring) = st.rings[dci as usize].as_ref() else { return false };
-            let deq = (ring.pa + (ring.enq as u64) * 16) | (ring.cycle as u64);
+            (ring.pa + (ring.enq as u64) * 16) | (ring.cycle as u64)
+        };
+        self.ep_cmd(TRB_SET_TR_DEQ, deq, slot, dci) == Some(CC_SUCCESS)
+    }
+
+    /// Send an endpoint command and wait for its own completion: a late one of an earlier command
+    /// that timed out does not count. The caller holds `cmd_lock`.
+    fn ep_cmd(&self, trb_type: u32, param: u64, slot: u8, dci: u8) -> Option<u8> {
+        {
+            let mut g = self.inner.lock();
             g.cmd_res.done = false;
-            g.cmd_ring.push(deq, 0, (TRB_SET_TR_DEQ << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+            let pa = g.cmd_ring.push(param, 0, (trb_type << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+            g.cmd_only = Some(pa);
             g.ring_db(0, 0);
         }
-        matches!(self.wait_cmd(250), Some((CC_SUCCESS, _)))
+        let r = self.wait_cmd(500);
+        self.inner.lock().cmd_only = None;
+        r.map(|(cc, _)| cc)
+    }
+
+    /// Take the transfer that timed out on (`slot`, `dci`) back from the controller, so that its
+    /// pages can be freed: stop the endpoint, then move its dequeue pointer past the transfer
+    /// (xHCI 1.2 §4.6.9, §4.6.10). False if the controller did not confirm both: it may still use
+    /// the pages, so the caller must not free them, ever, and the endpoint is given up. Its ring is
+    /// dropped (that page is not freed either), and later transfers on it fail at once.
+    /// The caller holds `cmd_lock`.
+    fn retire_xfer(&self, slot: u8, dci: u8) -> bool {
+        let stopped = match self.ep_cmd(TRB_STOP_EP, 0, slot, dci) {
+            Some(CC_SUCCESS) => true,
+            // It was not running. An error right after the timeout may have halted it, and then
+            // Reset Endpoint stops it; an endpoint stopped already refuses that and stays stopped.
+            Some(CC_CTX_STATE_ERR) => self.ep_cmd(TRB_RESET_EP, 0, slot, dci).is_some(),
+            _ => false,
+        };
+        let idle = stopped && self.skip_ring(slot, dci);
+        if !idle {
+            if let Some(Some(st)) = self.inner.lock().slots.get_mut(slot as usize) {
+                st.rings[dci as usize] = None;
+            }
+        }
+        crate::println!(
+            "xhci: slot {} endpoint {}: transfer timed out, {}",
+            slot, dci, if idle { "cancelled" } else { "not cancelled; endpoint given up" }
+        );
+        idle
     }
 
     /// Configure (or reconfigure) a non-EP0 endpoint (`dci` = ep_num*2 + dir_in) and allocate its transfer ring.
@@ -994,16 +1053,7 @@ impl Xhci {
             g.ring_db(0, 0);
         }
         if !matches!(self.wait_cmd(500), Some((CC_SUCCESS, _))) { return false }
-        {
-            let mut g = self.inner.lock();
-            let Some(Some(st)) = g.slots.get(slot as usize) else { return false };
-            let Some(ring) = st.rings[dci as usize].as_ref() else { return false };
-            let deq = (ring.pa + (ring.enq as u64) * 16) | (ring.cycle as u64);
-            g.cmd_res.done = false;
-            g.cmd_ring.push(deq, 0, (TRB_SET_TR_DEQ << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-            g.ring_db(0, 0);
-        }
-        matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
+        self.skip_ring(slot, dci)
     }
 
     /// Synchronous Bulk IN or OUT transfer using scatter-gather multi-page TRB chains
@@ -1025,6 +1075,7 @@ impl Xhci {
 
         let mut done = 0usize;
         let mut err_cc = None;
+        let mut idle = true; // the controller is done with the pages
         while done < total {
             let td_len = (total - done).min(npages * 4096);
             let td_pages = td_len.div_ceil(4096);
@@ -1044,16 +1095,18 @@ impl Xhci {
             }
             {
                 let mut g = self.inner.lock();
+                let g = &mut *g;
                 let Some(Some(st)) = g.slots.get_mut(slot as usize) else { err_cc = Some(0xff); break };
                 let Some(ring) = st.rings[dci as usize].as_mut() else { err_cc = Some(0xff); break };
                 let mut queued = 0usize;
+                g.sync_td.clear();
                 for i in 0..td_pages {
                     let c = (td_len - queued).min(4096);
                     let last = i + 1 == td_pages;
                     let td_rem = ((td_pages - 1 - i) as u32).min(31) << 17;
                     let flags = (TRB_NORMAL << 10)
                         | if last { (1 << 5) | (1 << 2) } else { (1 << 4) | (1 << 2) }; // CH on non-last, IOC on last, ISP on all
-                    ring.push((pfns[i] as u64) << 12, (c as u32) | td_rem, flags);
+                    g.sync_td.push(ring.push((pfns[i] as u64) << 12, (c as u32) | td_rem, flags));
                     queued += c;
                 }
                 g.sync_res.done = false;
@@ -1082,10 +1135,10 @@ impl Xhci {
                     if cc == CC_SHORT_PKT || got < td_len { break }
                 }
                 Some((cc, _)) => { err_cc = Some(cc); break }
-                None => { err_cc = Some(0xfe); break }
+                None => { idle = self.retire_xfer(slot, dci); err_cc = Some(0xfe); break }
             }
         }
-        for i in 0..npages { frame::put(pfns[i]); }
+        if idle { for i in 0..npages { frame::put(pfns[i]); } }
         if let Some(cc) = err_cc { Err(cc) } else { Ok(done) }
     }
 }
@@ -1211,7 +1264,9 @@ pub fn init() -> Option<Arc<Xhci>> {
             dcbaa_va,
             slots: Vec::new(),
             cmd_res: CmdResult { done: false, cc: 0, slot: 0 },
+            cmd_only: None,
             sync_wait: None,
+            sync_td: Vec::new(),
             sync_res: XferResult { done: false, cc: 0, residual: 0 },
             intr_eps: Vec::new(),
             async_eps: Vec::new(),
