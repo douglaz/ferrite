@@ -1094,7 +1094,9 @@ pub fn init() -> Option<Arc<Xhci>> {
     // PCI class 0x0c0330 = USB xHCI Host Controller
     let pci = crate::pci::devices().iter().find(|d| d.class == 0x0c0330)?.clone();
     if !pci.bars[0].mmio || pci.bars[0].addr == 0 { return None }
-    pci.enable();
+    // No DMA until the reset below: the firmware may have left the controller running on rings
+    // of its own, in memory that is the kernel's now.
+    pci.enable_decode();
     let map_len = pci.bars[0].size.clamp(0x1000, 0x20000);
     let cap = pci.map_bar(0, 0, map_len);
     let cap_len = (r32(cap) & 0xff) as u64;
@@ -1148,6 +1150,9 @@ pub fn init() -> Option<Arc<Xhci>> {
         crate::println!("xhci: reset timeout on {}", pci.name());
         return None;
     }
+    // The reset dropped every ring the firmware had set up. DMA is needed from here on: writing
+    // ERSTBA makes the controller read the event ring segment table.
+    pci.enable();
 
     // Configure MaxSlotsEn, DCBAA (+ scratchpads), Command Ring, Event Ring
     w32(op + 0x38, max_slots as u32);

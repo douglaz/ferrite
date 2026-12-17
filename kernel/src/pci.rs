@@ -28,6 +28,9 @@ impl Dev {
     pub fn ext_cap(&self, id: u16) -> Option<u16> { self.caps.iter().find(|c| c.0 == 0x100 + id).map(|c| c.1) }
     /// Enable memory decoding and bus mastering (for DMA).
     pub fn enable(&self) { let _g = self.lock.lock(); let c = self.r16(4); self.w16(4, c | 0x6); }
+    /// Enable memory decoding alone, and turn bus mastering off if the firmware left it on: the
+    /// registers can be used, but the device can do no DMA until `enable`.
+    pub fn enable_decode(&self) { let _g = self.lock.lock(); let c = self.r16(4); self.w16(4, (c | 0x2) & !0x4); }
     /// Map `len` bytes at `off` inside memory BAR `bar` (uncached).
     pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
         crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
