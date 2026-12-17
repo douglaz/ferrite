@@ -112,6 +112,23 @@ impl UsbMsc {
         }
         Ok(len - residue)
     }
+
+    /// The READ or WRITE CDB for `cnt` blocks at `lba`: the 10-byte form, or on a disk of
+    /// more than 2^32 blocks the 16-byte one, whose LBA field is 64 bits wide (as Linux's sd).
+    fn rw_cdb(&self, write: bool, lba: u64, cnt: u16) -> ([u8; 16], usize) {
+        let mut cdb = [0u8; 16];
+        if self.num_blocks > 1 << 32 {
+            cdb[0] = if write { 0x8A } else { 0x88 }; // WRITE(16) / READ(16)
+            cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+            cdb[10..14].copy_from_slice(&(cnt as u32).to_be_bytes());
+            (cdb, 16)
+        } else {
+            cdb[0] = if write { 0x2A } else { 0x28 }; // WRITE(10) / READ(10)
+            cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+            cdb[7..9].copy_from_slice(&cnt.to_be_bytes());
+            (cdb, 10)
+        }
+    }
 }
 
 impl BlockDevice for UsbMsc {
@@ -126,12 +143,9 @@ impl BlockDevice for UsbMsc {
         let mut off = 0usize;
         while rem > 0 {
             let cnt = rem.min(MAX_XFER / bs) as u16; // up to 64 KiB per command
-            let mut cdb = [0u8; 10];
-            cdb[0] = 0x28; // READ(10)
-            cdb[2..6].copy_from_slice(&(cur_lba as u32).to_be_bytes());
-            cdb[7..9].copy_from_slice(&cnt.to_be_bytes());
+            let (cdb, n) = self.rw_cdb(false, cur_lba, cnt);
             let bytes = (cnt as usize) * bs;
-            self.scsi_cmd(&cdb, true, &mut buf[off..off + bytes], true)?;
+            self.scsi_cmd(&cdb[..n], true, &mut buf[off..off + bytes], true)?;
             cur_lba += cnt as u64;
             off += bytes;
             rem -= cnt as usize;
@@ -149,11 +163,8 @@ impl BlockDevice for UsbMsc {
             let cnt = rem.min(MAX_XFER / bs) as u16;
             let bytes = (cnt as usize) * bs;
             scratch[..bytes].copy_from_slice(&buf[off..off + bytes]);
-            let mut cdb = [0u8; 10];
-            cdb[0] = 0x2A; // WRITE(10)
-            cdb[2..6].copy_from_slice(&(cur_lba as u32).to_be_bytes());
-            cdb[7..9].copy_from_slice(&cnt.to_be_bytes());
-            self.scsi_cmd(&cdb, false, &mut scratch[..bytes], true)?;
+            let (cdb, n) = self.rw_cdb(true, cur_lba, cnt);
+            self.scsi_cmd(&cdb[..n], false, &mut scratch[..bytes], true)?;
             cur_lba += cnt as u64;
             off += bytes;
             rem -= cnt as usize;
@@ -222,15 +233,33 @@ pub fn attach(
         crate::println!("usb-msc: READ_CAPACITY_10 failed on slot {}", slot);
         return;
     }
-    let last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
+    let mut last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
+    let mut block_size = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
+    // A last LBA of FFFFFFFFh means the disk is too large for READ CAPACITY(10): READ
+    // CAPACITY(16) (SERVICE ACTION IN(16), action 10h) gives the 64-bit value.
+    if last_lba == u32::MAX as u64 {
+        let mut cap16 = [0u8; 32];
+        let cdb = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cap16.len() as u8, 0, 0];
+        match tmp.scsi_cmd(&cdb, true, &mut cap16, false) {
+            Ok(n) if n >= 12 => {
+                last_lba = u64::from_be_bytes(cap16[0..8].try_into().unwrap());
+                block_size = u32::from_be_bytes([cap16[8], cap16[9], cap16[10], cap16[11]]);
+            }
+            _ => crate::println!("usb-msc: READ_CAPACITY_16 failed on slot {}, using 2^32 blocks", slot),
+        }
+    }
     // 0 means 512, as in Linux's sd driver.
-    let block_size = match u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]) { 0 => 512, n => n };
+    if block_size == 0 { block_size = 512 }
     // At least one block must fit in a command. Any such size will do for raw I/O, 520 bytes
     // included; `read_pages_dma` checks for itself that a size divides 4096.
     if !(512..=MAX_XFER).contains(&(block_size as usize)) {
         crate::println!("usb-msc: unsupported block size {} on slot {}", block_size, slot);
         return;
     }
+    let Some(num_blocks) = last_lba.checked_add(1).filter(|n| n.checked_mul(block_size as u64).is_some()) else {
+        crate::println!("usb-msc: unusable capacity on slot {}", slot);
+        return;
+    };
     let msc = Arc::new(UsbMsc {
         xhci: xhci.clone(),
         slot,
@@ -238,7 +267,7 @@ pub fn attach(
         out_dci,
         name: label,
         block_size,
-        num_blocks: last_lba + 1,
+        num_blocks,
         tag: AtomicU32::new(tmp.tag.load(Ordering::Relaxed)),
         io_lock: SpinLock::new(()),
         ignore_residue: AtomicBool::new(tmp.ignore_residue.load(Ordering::Relaxed)),
