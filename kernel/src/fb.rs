@@ -944,7 +944,7 @@ pub fn init(cmdline: &str) {
         let sz = (vw as usize) * (vh as usize) * 4;
         if !bar0.mmio || bar0.addr == 0 || (bar0.size as usize) < sz { return; }
         if unsafe { vbe_read(VBE_INDEX_ID) } < 0xB0C0 { return; }
-        dev.enable();
+        if !dev.enable() { return; }
         unsafe {
             vbe_write(VBE_INDEX_ENABLE, 0);
             vbe_write(VBE_INDEX_XRES, vw as u16);

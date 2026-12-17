@@ -135,7 +135,7 @@ pub fn init() {
         for pci in crate::pci::devices() {
             if pci.vendor != NV_VENDOR || (pci.class >> 16) & 0xff != 0x03 { continue }
             let Some(io) = Bar0Io::map(pci) else { continue };
-            pci.enable();
+            if !pci.enable() { continue }
             if crate::pci::boot_vga().as_deref() == Some(pci.name().as_str()) {
                 crate::println!("nv_rs: {}: the firmware framebuffer goes away now; the rest of this log is in /proc/kmsg", pci.name());
                 crate::fb::detach();

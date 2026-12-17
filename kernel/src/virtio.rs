@@ -65,7 +65,7 @@ impl Transport {
             }
         }
         if common == 0 || notify == 0 { return None }
-        pci.enable();
+        if !pci.enable() { return None }
         let t = Transport { pci, common, notify, notify_mult, device };
         t.set_status(0);
         while t.status() != 0 { core::hint::spin_loop() }

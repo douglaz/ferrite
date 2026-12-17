@@ -26,6 +26,7 @@ mod mm;
 mod net;
 pub use net::{igc, inet, nic, virtio_net};
 mod pci;
+mod pci_tree;
 mod virtio;
 mod nv_rs;
 mod nvme;

@@ -764,14 +764,14 @@ pub fn probe(cmdline: &str) {
     let want_bdf = cmdline.split(' ').find_map(|a| a.strip_prefix("igc.bdf="));
     let (pci, r) = if let Some(bdf) = want_bdf {
         let Some(d) = devs.iter().find(|d| d.name().ends_with(bdf)).cloned() else { return };
-        d.enable();
+        if !d.enable() { return }
         let r = Regs(d.map_bar(0, 0, 128 * 1024));
         (d, r)
     } else if devs.len() > 1 {
         let mut first_pair = None;
         let mut up_pair = None;
         for d in &devs {
-            d.enable();
+            if !d.enable() { continue }
             let r = Regs(d.map_bar(0, 0, 128 * 1024));
             let lu = (r.r(STATUS) & STATUS_LU) != 0;
             crate::println!("igc: candidate {} link={}", d.name(), if lu { "up" } else { "down" });
@@ -786,7 +786,7 @@ pub fn probe(cmdline: &str) {
         p
     } else {
         let d = devs[0].clone();
-        d.enable();
+        if !d.enable() { return }
         let r = Regs(d.map_bar(0, 0, 128 * 1024));
         (d, r)
     };

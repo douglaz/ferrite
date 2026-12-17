@@ -848,7 +848,7 @@ fn admin_cmd(admin: &mut QueueRing, sqe: Sqe) -> KResult<Cqe> {
 
 fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     if !pci.bars[0].mmio || pci.bars[0].addr == 0 { return; }
-    pci.enable();
+    if !pci.enable() { return; }
     let bar_va = pci.map_bar(0, 0, pci.bars[0].size.max(0x4000).min(0x10000));
 
     let cap = r64(bar_va, REG_CAP);

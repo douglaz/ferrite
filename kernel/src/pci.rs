@@ -1,6 +1,7 @@
 //! PCI Express: enumeration through ECAM (ACPI MCFG), BAR sizing,
 //! capabilities, and the /sys/bus/pci view libcuda and tools read.
 use alloc::{format, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU8, Ordering};
 use crate::sync::{Once, SpinLock};
 
 pub struct Bar { pub addr: u64, pub size: u64, pub mmio: bool, pub prefetch: bool, pub is64: bool }
@@ -26,11 +27,59 @@ impl Dev {
     pub fn w8(&self, off: u16, v: u8) { unsafe { core::ptr::write_volatile((self.cfg + off as u64) as *mut u8, v) } }
     pub fn cap(&self, id: u8) -> Option<u16> { self.caps.iter().find(|c| c.0 == id as u16).map(|c| c.1) }
     pub fn ext_cap(&self, id: u16) -> Option<u16> { self.caps.iter().find(|c| c.0 == 0x100 + id).map(|c| c.1) }
-    /// Enable memory decoding and bus mastering (for DMA).
-    pub fn enable(&self) { let _g = self.lock.lock(); let c = self.r16(4); self.w16(4, c | 0x6); }
-    /// Enable memory decoding alone, and turn bus mastering off if the firmware left it on: the
-    /// registers can be used, but the device can do no DMA until `enable`.
-    pub fn enable_decode(&self) { let _g = self.lock.lock(); let c = self.r16(4); self.w16(4, (c | 0x2) & !0x4); }
+    /// Enable memory decoding and bus mastering (for DMA), and the same on the bridges above: a PCI Express port
+    /// with bus mastering off does not pass on what comes from below it, DMA and MSI alike. False, with nothing
+    /// turned on anywhere, when the way up to the root is not certain: the device cannot be used then.
+    #[must_use]
+    pub fn enable(&self) -> bool {
+        let above = match self.bridges_above() {
+            Ok(v) => v,
+            Err(why) => {
+                crate::println!("pci: {} not enabled, nor anything above it: {}", self.name(), why);
+                return false;
+            }
+        };
+        for b in above.into_iter().rev().chain([self]) {
+            let _g = b.lock.lock();
+            let c = b.r16(4);
+            if c & 0x6 != 0x6 { b.w16(4, c | 0x6); }
+        }
+        true
+    }
+    /// Enable memory decoding alone (and on the bridges above), and turn bus mastering off if the firmware
+    /// left it on: the registers can be used, but the device can do no DMA until `enable`. False, with
+    /// nothing turned on anywhere, when the way up to the root is not certain.
+    #[must_use]
+    pub fn enable_decode(&self) -> bool {
+        let above = match self.bridges_above() {
+            Ok(v) => v,
+            Err(why) => {
+                crate::println!("pci: {} not enabled, nor anything above it: {}", self.name(), why);
+                return false;
+            }
+        };
+        for b in above.into_iter().rev() {
+            let _g = b.lock.lock();
+            let c = b.r16(4);
+            if c & 0x2 != 0x2 { b.w16(4, c | 0x2); }
+        }
+        let _g = self.lock.lock();
+        let c = self.r16(4);
+        self.w16(4, (c | 0x2) & !0x4);
+        true
+    }
+    /// The PCI bridges above this function, from its own bus up to the root bus (`pci_tree::way_up`).
+    fn bridges_above(&self) -> Result<Vec<&'static Dev>, alloc::string::String> {
+        let (devs, bridges): (Vec<&'static Dev>, Vec<_>) = devices().iter().filter_map(|d| Some((&**d, d.bridge()?))).unzip();
+        Ok(crate::pci_tree::way_up(self.bus, ROOT_BUS.load(Ordering::Relaxed), &bridges)?.into_iter().map(|i| devs[i]).collect())
+    }
+    /// This function's bus numbers if its header is a bridge's; None before anything has numbered them.
+    fn bridge(&self) -> Option<crate::pci_tree::Bridge> {
+        if self.r8(0x0e) & 0x7f != 1 { return None }
+        let (primary, sec, sub) = (self.r8(0x18), self.r8(0x19), self.r8(0x1a));
+        if sec == 0 && sub == 0 { return None }
+        Some(crate::pci_tree::Bridge { bus: self.bus, primary, sec, sub, class: self.class })
+    }
     /// Map `len` bytes at `off` inside memory BAR `bar` (uncached).
     pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
         crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
@@ -119,13 +168,17 @@ pub fn find_bdf(bus: u8, dev: u8, func: u8) -> Option<Arc<Dev>> {
     devices().iter().find(|d| d.bus == bus && d.dev == dev && d.func == func).cloned()
 }
 
-struct Ecam { base: u64, start: u8, end: u8, map: [u64; 256] }
+/// The bus the enumeration starts on: the first that MCFG lists, not always 0.
+static ROOT_BUS: AtomicU8 = AtomicU8::new(0);
+
+/// `base` is bus 0's address, whatever the first bus is (PCI Firmware Specification 3.0, 4.1.2).
+struct Ecam { base: u64, end: u8, map: [u64; 256] }
 
 impl Ecam {
     /// Map one bus (1 MiB) on first use.
     fn bus(&mut self, b: u8) -> u64 {
         if self.map[b as usize] == 0 {
-            self.map[b as usize] = crate::mm::paging::ioremap(self.base + ((b - self.start) as u64) * (1 << 20), 1 << 20, false);
+            self.map[b as usize] = crate::mm::paging::ioremap(self.base + (b as u64) * (1 << 20), 1 << 20, false);
         }
         self.map[b as usize]
     }
@@ -137,9 +190,8 @@ pub fn init(rsdp: u64, mem: &[(u64, u64)]) {
         let e = mcfg.add(44);
         (core::ptr::read_unaligned(e as *const u64), *e.add(10), *e.add(11))
     };
-    let mut ecam = Ecam { base: base - (start as u64) * (1 << 20), start: 0, end, map: [0; 256] };
-    ecam.start = 0; // base adjusted so bus numbers index from 0
-    let _ = start;
+    let mut ecam = Ecam { base, end, map: [0; 256] };
+    ROOT_BUS.store(start, Ordering::Relaxed);
     let mut devs = Vec::new();
     scan_bus(&mut ecam, start, &mut devs);
     assign_roms(&mut devs, mem, base);

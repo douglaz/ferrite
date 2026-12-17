@@ -284,7 +284,7 @@ pub fn probe_gpus() {
         }
 
         let is_boot_vga = pci::boot_vga().as_deref() == Some(pci.name().as_str());
-        pci.enable();
+        if !pci.enable() { continue }
 
         let d = NvDevice::new_gpu(minor, pci.bus, pci.dev, pci.func);
         let nv = d.nv_ptr();

@@ -10,6 +10,8 @@
 #   3. igc TX/RX 256-entry ring wraparound & header-bounds arithmetic.
 #   4. Compile-time lock-ordering zero-size & negative compile-fail proof
 #      (proving TimerLevel -> NetLevel inversion is rejected by rustc).
+#   5. PCI bridge bus-number tree (exact kernel/src/pci_tree.rs): the way from a
+#      function to the root bus, switches, and overlapping or misnumbered bridges.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -26,6 +28,9 @@ mod hid_parse;
 
 #[path = "../../kernel/src/fs/crc32.rs"]
 mod crc32;
+
+#[path = "../../kernel/src/pci_tree.rs"]
+mod pci_tree;
 
 // ---- 1. USB HID Report Descriptor Parser ----
 
@@ -222,6 +227,75 @@ fn igc_ring_index_wraparound_invariants() {
         head = (head + drain) & (N - 1);
     }
 }
+
+// ---- 5. PCI Bridge Bus Numbers ----
+
+fn br(bus: u8, sec: u8, sub: u8) -> pci_tree::Bridge {
+    pci_tree::Bridge { bus, primary: bus, sec, sub, class: 0x060400 }
+}
+
+/// Root port to bus 1, a switch's upstream port to bus 2, downstream ports to 3, 4 (a nested switch 5-7) and 8.
+fn switch() -> Vec<pci_tree::Bridge> {
+    vec![br(0, 1, 8), br(1, 2, 8), br(2, 3, 3), br(2, 4, 7), br(2, 8, 8), br(4, 5, 7), br(5, 6, 6), br(5, 7, 7), br(0, 9, 9)]
+}
+
+#[test]
+fn pci_way_up_through_switches() {
+    let s = switch();
+    assert_eq!(pci_tree::way_up(0, 0, &s), Ok(vec![]));
+    assert_eq!(pci_tree::way_up(1, 0, &s), Ok(vec![0]));
+    assert_eq!(pci_tree::way_up(3, 0, &s), Ok(vec![2, 1, 0]));
+    assert_eq!(pci_tree::way_up(7, 0, &s), Ok(vec![7, 5, 3, 1, 0]));
+    assert_eq!(pci_tree::way_up(8, 0, &s), Ok(vec![4, 1, 0]));
+    assert_eq!(pci_tree::way_up(9, 0, &s), Ok(vec![8]));
+    // numbers kept free for hot-plug, inside a port's range
+    assert_eq!(pci_tree::way_up(6, 0, &[br(0, 1, 9), br(1, 2, 5), br(1, 6, 9)]), Ok(vec![2, 0]));
+}
+
+#[test]
+fn pci_way_up_to_a_root_bus_above_0() {
+    let s = [br(0x40, 0x41, 0x44), br(0x41, 0x42, 0x42), br(0x41, 0x43, 0x44), br(0x40, 0x45, 0x45)];
+    assert_eq!(pci_tree::way_up(0x40, 0x40, &s), Ok(vec![]));
+    assert_eq!(pci_tree::way_up(0x43, 0x40, &s), Ok(vec![2, 0]));
+    assert_eq!(pci_tree::way_up(0x45, 0x40, &s), Ok(vec![3]));
+    assert!(pci_tree::way_up(0x43, 0, &s).is_err());
+    // a second root port over the first
+    assert!(pci_tree::way_up(0x43, 0x40, &[s[0], s[1], s[2], br(0x40, 0x44, 0x45)]).is_err());
+}
+
+#[test]
+fn pci_way_up_refuses_what_is_not_a_tree() {
+    // each case changes one bridge of the switch above and asks for the way from bus 3
+    let cases: [(&str, usize, pci_tree::Bridge); 10] = [
+        ("a wrong primary bus number", 1, pci_tree::Bridge { primary: 0, ..br(1, 2, 8) }),
+        ("not a PCI bridge", 1, pci_tree::Bridge { class: 0x060900, ..br(1, 2, 8) }),
+        ("a range the wrong way round", 2, br(2, 3, 2)),
+        ("a range that leaves out the bridges below", 1, br(1, 2, 2)),
+        ("another bridge to the same bus", 4, br(2, 3, 8)),
+        ("a sibling over a bus on the way", 8, br(0, 2, 9)),
+        ("a sibling that reaches past its parent", 4, br(2, 8, 9)),
+        ("two other siblings that overlap", 3, br(2, 4, 8)),
+        ("a nested bridge with a wrong primary bus number", 6, pci_tree::Bridge { primary: 4, ..br(5, 6, 6) }),
+        ("a nested bridge that leaves its parent's range", 7, br(5, 7, 8)),
+    ];
+    for (what, i, b) in cases {
+        let mut s = switch();
+        s[i] = b;
+        assert!(pci_tree::way_up(3, 0, &s).is_err(), "{what}");
+    }
+    // siblings 02-05 and 04-08 overlap, seen from a third port; apart, they pass
+    assert!(pci_tree::way_up(9, 0, &[br(0, 1, 9), br(1, 2, 5), br(1, 4, 8), br(1, 9, 9)]).is_err());
+    assert!(pci_tree::way_up(9, 0, &[br(0, 1, 9), br(1, 2, 3), br(1, 4, 8), br(1, 9, 9)]).is_ok());
+    // a range inside another one, on a bus that no bridge leads to: seen from bus 9, and the same with its parent
+    assert!(pci_tree::way_up(9, 0, &[br(0, 1, 9), br(1, 9, 9), br(1, 2, 8), br(4, 5, 6)]).is_err());
+    assert!(pci_tree::way_up(9, 0, &[br(0, 1, 9), br(1, 9, 9), br(1, 2, 8), br(2, 4, 6), br(4, 5, 6)]).is_ok());
+    // a bridge header of another class, off the way
+    let cardbus = pci_tree::Bridge { class: 0x060700, ..br(1, 2, 8) };
+    assert!(pci_tree::way_up(9, 0, &[br(0, 1, 9), br(1, 9, 9), cardbus]).is_err());
+    // no way to the root bus, and a loop
+    assert!(pci_tree::way_up(3, 0, &[br(1, 3, 3)]).is_err());
+    assert!(pci_tree::way_up(3, 0, &[br(4, 3, 4), br(3, 4, 4)]).is_err());
+}
 EOF
 
 rustc --edition 2024 --test -C debug-assertions=on -C overflow-checks=on -o "$W/parser_tests" "$W/tests.rs"
@@ -281,4 +355,4 @@ if rustc --edition 2024 -o "$W/lock_order_fail" "$W/lock_order_fail.rs" 2>/dev/n
   echo "[verify-parsers] FAIL: inverted lock order unexpectedly compiled!"
   exit 1
 fi
-echo "[verify-parsers] PASS (parsers + 10k HID fuzz + CRC32/FHCRC + ring math + lock-order compile-fail)"
+echo "[verify-parsers] PASS (parsers + 10k HID fuzz + CRC32/FHCRC + PCI bridge tree + ring math + lock-order compile-fail)"

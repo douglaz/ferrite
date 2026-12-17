@@ -508,7 +508,7 @@ fn hda_irq() {
 
 fn probe_one(pci: &crate::pci::Dev) {
     if !pci.bars[0].mmio || pci.bars[0].addr == 0 { return; }
-    pci.enable();
+    if !pci.enable() { return; }
     let bar = pci.map_bar(0, 0, pci.bars[0].size.max(0x4000).min(0x10000));
 
     let gcap = r16(bar, REG_GCAP);
