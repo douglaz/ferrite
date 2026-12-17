@@ -1049,7 +1049,8 @@ impl Xhci {
 
     /// Synchronous Bulk IN or OUT transfer using scatter-gather multi-page TRB chains
     /// (up to 64 KiB per doorbell + single MSI-X completion, matching SCSI READ(10)/WRITE(10)).
-    pub fn bulk_xfer(&self, slot: u8, dci: u8, is_in: bool, buf: &mut [u8]) -> Result<usize, u8> {
+    /// Each chain may take `timeout_ms`.
+    pub fn bulk_xfer(&self, slot: u8, dci: u8, is_in: bool, buf: &mut [u8], timeout_ms: u64) -> Result<usize, u8> {
         let _cl = self.cmd_lock.lock();
         let total = buf.len();
         if total == 0 { return Ok(0) }
@@ -1104,7 +1105,7 @@ impl Xhci {
                 g.sync_wait = Some((slot, dci));
                 g.ring_db(slot, dci as u32);
             }
-            match self.wait_sync_xfer(2000) {
+            match self.wait_sync_xfer(timeout_ms) {
                 Some((cc, residual, trb)) if cc == CC_SUCCESS || cc == CC_SHORT_PKT => {
                     // The residual counts from the end of the event's TRB, not of the TD: every
                     // TRB before that one was filled (4096 bytes each), none after it was used.

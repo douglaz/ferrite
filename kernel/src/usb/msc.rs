@@ -5,13 +5,30 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::blk::{self, BlockDevice};
 use crate::errno::*;
-use crate::sync::SpinLock;
+use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
 use super::xhci::{Xhci, EP_BULK_IN, EP_BULK_OUT};
 
 const CBW_SIG: u32 = 0x4342_5355; // "USBC"
 const CSW_SIG: u32 = 0x5342_5355; // "USBS"
 /// Largest data phase of one READ or WRITE, whatever the block size.
 const MAX_XFER: usize = 64 * 1024;
+/// How long one transfer may take.
+const XFER_TIMEOUT_MS: u64 = 2_000;
+/// The same for the CSW of SYNCHRONIZE CACHE, which the device sends once its whole cache is on
+/// the medium: the base command timeout of Linux's sd driver (SD_TIMEOUT).
+const FLUSH_TIMEOUT_MS: u64 = 30_000;
+
+/// Why a Bulk-Only command failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fail {
+    /// The disk was unplugged before the command went out.
+    Gone,
+    /// CSW status 1 (command failed): the device holds sense data for REQUEST SENSE.
+    Check,
+    /// Anything else: a failed transfer, a malformed CSW, a phase error, or a data phase
+    /// that does not agree with good status.
+    Io,
+}
 
 struct UsbMsc {
     xhci: Arc<Xhci>,
@@ -25,12 +42,31 @@ struct UsbMsc {
     block_size: u32,
     num_blocks: u64,
     tag: AtomicU32,
-    io_lock: SpinLock<()>,
+    /// One command at a time. It sleeps: a flush can hold it for `FLUSH_TIMEOUT_MS`, far longer
+    /// than a spinlock may be held with interrupts off. Taken with `lock`.
+    io_lock: SleepMutex<()>,
+    /// Held while waiting for `io_lock`, see `lock`.
+    turn: SleepMutex<()>,
     /// The device reports bogus CSW residues (see `scsi_cmd`): they are ignored.
     ignore_residue: AtomicBool,
+    /// From MODE SENSE at attach: WRITE(10) honours the FUA bit (DPOFUA)...
+    dpofua: bool,
+    /// ...and the caching page's WCE bit (None without a whole caching page).
+    write_cache: Option<bool>,
+    /// The device does not implement SYNCHRONIZE CACHE, and no caching page says it has a write
+    /// cache (see `flush`): none is sent from then on.
+    no_sync_cache: AtomicBool,
 }
 
 impl UsbMsc {
+    /// Take `io_lock` in turn. A `SleepMutex` goes to whoever tries first, and a task that releases it
+    /// and wants it again is always faster than one that has to wake up, so a long read would keep
+    /// everybody else out. Here that task finds `turn` held by the one that waits.
+    fn lock(&self) -> SleepMutexGuard<'_, ()> {
+        let _turn = self.turn.lock();
+        self.io_lock.lock()
+    }
+
     /// Clear a halted bulk endpoint on both sides (Bulk-Only Transport §6.7.2): Reset Endpoint
     /// and Set TR Dequeue Pointer on the controller, then CLEAR_FEATURE(ENDPOINT_HALT) to the
     /// device, which answers STALL on that endpoint until it gets one. Both ends then start
@@ -51,10 +87,19 @@ impl UsbMsc {
     /// less than asked (INQUIRY, REQUEST SENSE). Returns the number of valid bytes: the
     /// transfer length less the residue, or the bytes moved where residues are ignored.
     fn scsi_cmd(&self, cdb: &[u8], data_in: bool, data: &mut [u8], exact: bool) -> KResult<usize> {
-        let _g = self.io_lock.lock();
+        let _g = self.lock();
+        self.scsi_cmd_locked(cdb, data_in, data, exact).map_err(|f| match f {
+            Fail::Gone => ENODEV,
+            Fail::Check | Fail::Io => EIO,
+        })
+    }
+
+    /// `scsi_cmd` for a caller that holds `io_lock`, so that a command and the REQUEST SENSE
+    /// that reads its sense data cannot be separated by another command.
+    fn scsi_cmd_locked(&self, cdb: &[u8], data_in: bool, data: &mut [u8], exact: bool) -> Result<usize, Fail> {
         // Checked under io_lock, which `disconnect` takes after setting it and before the
         // slot is disabled: no command of a removed disk reaches the slot's next device.
-        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
+        if self.gone.load(Ordering::Acquire) { return Err(Fail::Gone) }
         let tag = self.tag.fetch_add(1, Ordering::Relaxed) + 1;
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIG.to_le_bytes());
@@ -65,14 +110,14 @@ impl UsbMsc {
         cbw[14] = cdb.len().min(16) as u8;
         cbw[15..15 + cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
 
-        if self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw) != Ok(cbw.len()) {
-            return Err(EIO);
+        if self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw, XFER_TIMEOUT_MS) != Ok(cbw.len()) {
+            return Err(Fail::Io);
         }
         let mut got = 0usize;
         let mut data_ok = true;
         if !data.is_empty() {
             let dci = if data_in { self.in_dci } else { self.out_dci };
-            match self.xhci.bulk_xfer(self.slot, dci, data_in, data) {
+            match self.xhci.bulk_xfer(self.slot, dci, data_in, data, XFER_TIMEOUT_MS) {
                 Ok(n) => got = n,
                 Err(_) => {
                     // Clear the halt, then still read the CSW: the device sends it before it
@@ -83,14 +128,15 @@ impl UsbMsc {
             }
         }
         let mut csw = [0u8; 13];
-        let csw_len = match self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw) {
+        let csw_ms = if cdb[0] == 0x35 { FLUSH_TIMEOUT_MS } else { XFER_TIMEOUT_MS };
+        let csw_len = match self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw, csw_ms) {
             Ok(n) => n,
             // A STALL in place of the CSW (a device may halt Bulk-In after a short data phase):
             // clear it and read the CSW once more.
             Err(_) if self.clear_halt(self.in_dci) => {
-                self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw).map_err(|_| EIO)?
+                self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw, csw_ms).map_err(|_| Fail::Io)?
             }
-            Err(_) => return Err(EIO),
+            Err(_) => return Err(Fail::Io),
         };
         let sig = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
         let rtag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
@@ -98,7 +144,7 @@ impl UsbMsc {
         let status = csw[12];
         let len = data.len();
         if csw_len != csw.len() || sig != CSW_SIG || rtag != tag {
-            return Err(EIO);
+            return Err(Fail::Io);
         }
         // A device that sends all of INQUIRY or READ CAPACITY(10) with good status and still
         // reports a residue makes its residues up: ignore them from then on, as Linux does.
@@ -109,20 +155,28 @@ impl UsbMsc {
         }
         // What the data phase moved counts then: a short REQUEST SENSE is still a valid one.
         if self.ignore_residue.load(Ordering::Relaxed) { residue = len - got }
-        if status != 0 || residue > len {
-            return Err(EIO);
+        // A residue larger than the transfer is malformed whatever the status.
+        if residue > len {
+            return Err(Fail::Io);
+        }
+        match status {
+            0 => {}
+            1 => return Err(Fail::Check),
+            _ => return Err(Fail::Io),
         }
         // Good status: the device must have moved at least the bytes it reports as valid.
         if !data_ok || got < len - residue || (exact && residue != 0) {
-            return Err(EIO);
+            return Err(Fail::Io);
         }
         Ok(len - residue)
     }
 
     /// The READ or WRITE CDB for `cnt` blocks at `lba`: the 10-byte form, or on a disk of
     /// more than 2^32 blocks the 16-byte one, whose LBA field is 64 bits wide (as Linux's sd).
-    fn rw_cdb(&self, write: bool, lba: u64, cnt: u16) -> ([u8; 16], usize) {
+    /// Sets the FUA bit (byte 1 bit 3 in both WRITE(10) and WRITE(16)) when `write && fua`.
+    fn rw_cdb(&self, write: bool, lba: u64, cnt: u16, fua: bool) -> ([u8; 16], usize) {
         let mut cdb = [0u8; 16];
+        if write && fua { cdb[1] = 0x08; }
         if self.num_blocks > 1 << 32 {
             cdb[0] = if write { 0x8A } else { 0x88 }; // WRITE(16) / READ(16)
             cdb[2..10].copy_from_slice(&lba.to_be_bytes());
@@ -135,6 +189,78 @@ impl UsbMsc {
             (cdb, 10)
         }
     }
+
+    /// REQUEST SENSE for a caller that holds `io_lock`: (sense key, ASC, ASCQ) of current
+    /// sense data, fixed or descriptor format. Deferred sense (about an earlier command)
+    /// gives None: it says nothing about the command that just failed.
+    fn request_sense_locked(&self) -> Option<(u8, u8, u8)> {
+        let mut s = [0u8; 18];
+        let n = self.scsi_cmd_locked(&[0x03, 0, 0, 0, 18, 0], true, &mut s, false).ok()?;
+        match s[0] & 0x7f {
+            0x70 if n >= 14 => Some((s[2] & 0x0f, s[12], s[13])),
+            0x72 if n >= 4 => Some((s[1] & 0x0f, s[2], s[3])),
+            _ => None,
+        }
+    }
+
+    /// MODE SENSE(6) of all pages, 192 bytes, as Linux asks USB disks (some fail a request
+    /// for page 08h alone): (DPOFUA, WCE). A device that answers nothing usable is taken as
+    /// without FUA and with an unknown cache.
+    fn mode_sense(&self) -> (bool, Option<bool>) {
+        let mut b = [0u8; 192];
+        match self.scsi_cmd(&[0x1A, 0, 0x3F, 0, b.len() as u8, 0], true, &mut b, false) {
+            Ok(n) if n >= 4 => {
+                // Only the bytes the mode data length declares (it does not count itself).
+                let end = (b[0] as usize + 1).min(n);
+                let pages = b.get(4 + b[3] as usize..end).unwrap_or(&[]);
+                (b[2] & 0x10 != 0, caching_wce(pages))
+            }
+            _ => (false, None),
+        }
+    }
+
+    /// WRITE(10)/WRITE(16) of whole blocks, with the FUA bit when `fua`.
+    fn write_cmds(&self, lba: u64, buf: &[u8], fua: bool) -> KResult<()> {
+        // Before any data is copied for the device, whatever its block size was.
+        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
+        let bs = self.block_size as usize;
+        if buf.len() % bs != 0 { return Err(EINVAL) }
+        let mut rem = buf.len() / bs;
+        let mut cur_lba = lba;
+        let mut off = 0usize;
+        let mut scratch = alloc::vec![0u8; MAX_XFER];
+        while rem > 0 {
+            let cnt = rem.min(MAX_XFER / bs) as u16;
+            let bytes = (cnt as usize) * bs;
+            scratch[..bytes].copy_from_slice(&buf[off..off + bytes]);
+            let (cdb, n) = self.rw_cdb(true, cur_lba, cnt, fua);
+            self.scsi_cmd(&cdb[..n], false, &mut scratch[..bytes], true)?;
+            cur_lba += cnt as u64;
+            off += bytes;
+            rem -= cnt as usize;
+        }
+        Ok(())
+    }
+}
+
+/// WCE of the caching mode page (08h) in `pages`, or None when it is missing, cut short, or
+/// shorter than the SCSI-2 caching page (page length 0Ah): only a whole page is believed.
+fn caching_wce(mut pages: &[u8]) -> Option<bool> {
+    while pages.len() >= 2 {
+        // A page in sub-page format (SPF) has a 4-byte header and is never the caching page.
+        let spf = pages[0] & 0x40 != 0;
+        let (hdr, len) = if spf {
+            (4, u16::from_be_bytes([*pages.get(2)?, *pages.get(3)?]) as usize)
+        } else {
+            (2, pages[1] as usize)
+        };
+        let page = pages.get(..hdr + len)?;
+        if !spf && page[0] & 0x3f == 0x08 {
+            return (len >= 0x0a).then(|| page[2] & 0x04 != 0);
+        }
+        pages = &pages[hdr + len..];
+    }
+    None
 }
 
 impl BlockDevice for UsbMsc {
@@ -150,7 +276,7 @@ impl BlockDevice for UsbMsc {
         let mut off = 0usize;
         while rem > 0 {
             let cnt = rem.min(MAX_XFER / bs) as u16; // up to 64 KiB per command
-            let (cdb, n) = self.rw_cdb(false, cur_lba, cnt);
+            let (cdb, n) = self.rw_cdb(false, cur_lba, cnt, false);
             let bytes = (cnt as usize) * bs;
             self.scsi_cmd(&cdb[..n], true, &mut buf[off..off + bytes], true)?;
             cur_lba += cnt as u64;
@@ -160,25 +286,47 @@ impl BlockDevice for UsbMsc {
         Ok(())
     }
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
-        // Before any data is copied for the device, whatever its block size was.
-        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
-        let bs = self.block_size as usize;
-        if buf.len() % bs != 0 { return Err(EINVAL) }
-        let mut rem = buf.len() / bs;
-        let mut cur_lba = lba;
-        let mut off = 0usize;
-        let mut scratch = alloc::vec![0u8; MAX_XFER];
-        while rem > 0 {
-            let cnt = rem.min(MAX_XFER / bs) as u16;
-            let bytes = (cnt as usize) * bs;
-            scratch[..bytes].copy_from_slice(&buf[off..off + bytes]);
-            let (cdb, n) = self.rw_cdb(true, cur_lba, cnt);
-            self.scsi_cmd(&cdb[..n], false, &mut scratch[..bytes], true)?;
-            cur_lba += cnt as u64;
-            off += bytes;
-            rem -= cnt as usize;
+        self.write_cmds(lba, buf, false)
+    }
+    /// The FUA bit on a device that reports DPOFUA; otherwise the write, then a flush. A
+    /// write-through disk needs neither: the write is on the medium when it completes.
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        if self.dpofua && self.write_cache != Some(false) {
+            self.write_cmds(lba, buf, true)
+        } else {
+            self.write_cmds(lba, buf, false)?;
+            self.flush()
         }
-        Ok(())
+    }
+    /// SYNCHRONIZE CACHE(10) over the whole medium (LBA 0, 0 blocks). Commands run one at a
+    /// time under `io_lock`, so it covers every write that completed before it.
+    /// - WCE=0, a write-through disk: nothing to flush, nothing is sent.
+    /// - No readable caching page: the command is sent. If the device answers that it does not
+    ///   implement it (ILLEGAL REQUEST with ASC 20h, invalid operation code, or 24h, invalid
+    ///   field in CDB), it is taken as write-through, as Linux takes any disk without that page.
+    /// - Anything else that fails is EIO, including that same answer from a disk with WCE=1.
+    fn flush(&self) -> KResult<()> {
+        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
+        if self.write_cache == Some(false) || self.no_sync_cache.load(Ordering::Relaxed) { return Ok(()) }
+        // The command and its REQUEST SENSE under one hold of io_lock: no other command can
+        // replace the sense data in between.
+        let g = self.lock();
+        let r = self.scsi_cmd_locked(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], true);
+        let sense = if r == Err(Fail::Check) { self.request_sense_locked() } else { None };
+        drop(g);
+        match r {
+            Ok(_) => Ok(()),
+            Err(Fail::Gone) => Err(ENODEV),
+            Err(Fail::Check) if self.write_cache.is_none() && matches!(sense, Some((0x05, 0x20 | 0x24, _))) => {
+                self.no_sync_cache.store(true, Ordering::Relaxed);
+                crate::println!("usb-msc: {}: no SYNCHRONIZE CACHE and no caching page, taken as write-through", self.name);
+                Ok(())
+            }
+            Err(f) => {
+                crate::println!("usb-msc: {}: SYNCHRONIZE CACHE failed ({:?}, sense {:?})", self.name, f, sense);
+                Err(EIO)
+            }
+        }
     }
 }
 
@@ -197,10 +345,8 @@ pub fn disconnect(xhci: &Arc<Xhci>, slot: u8) {
     };
     for m in removed {
         m.gone.store(true, Ordering::Release);
-        // Not `lock()`: the command in flight waits for the controller, which serves one transfer at
-        // a time. Behind slow transfers of other devices that can take longer than the 5 seconds after
-        // which a spinlock's waiter panics. Commands that come later see `gone` and end at once.
-        while m.io_lock.try_lock().is_none() { xhci.sleep_ms(1); }
+        // Wait for any command in flight to finish before disabling the slot.
+        drop(m.lock());
         crate::println!("usb-msc: {} on slot {} unplugged", m.name, slot);
         blk::unregister(&(m as Arc<dyn BlockDevice>));
     }
@@ -237,8 +383,12 @@ pub fn attach(
         block_size: 512,
         num_blocks: 0,
         tag: AtomicU32::new(0),
-        io_lock: SpinLock::new(()),
+        io_lock: SleepMutex::new(()),
+        turn: SleepMutex::new(()),
         ignore_residue: AtomicBool::new(false),
+        dpofua: false,
+        write_cache: None,
+        no_sync_cache: AtomicBool::new(false),
     };
 
     // SCSI INQUIRY (36 bytes)
@@ -294,6 +444,8 @@ pub fn attach(
         crate::println!("usb-msc: unusable capacity on slot {}", slot);
         return;
     };
+    let (dpofua, write_cache) = tmp.mode_sense();
+    crate::println!("usb-msc: slot {}: DPOFUA {}, write cache {:?}", slot, dpofua, write_cache);
     let msc = Arc::new(UsbMsc {
         xhci: xhci.clone(),
         slot,
@@ -304,8 +456,12 @@ pub fn attach(
         block_size,
         num_blocks,
         tag: AtomicU32::new(tmp.tag.load(Ordering::Relaxed)),
-        io_lock: SpinLock::new(()),
+        io_lock: SleepMutex::new(()),
+        turn: SleepMutex::new(()),
         ignore_residue: AtomicBool::new(tmp.ignore_residue.load(Ordering::Relaxed)),
+        dpofua,
+        write_cache,
+        no_sync_cache: AtomicBool::new(false),
     });
     DEVICES.lock().push(msc.clone());
     blk::register(msc);
