@@ -13,7 +13,7 @@ use crate::blk::BlockDevice;
 use crate::errno::*;
 use crate::fs::{self, DirEntry, File, Inode, IoBuf, IoSrc, Stat, DT_DIR, DT_REG, S_IFDIR, S_IFMT, S_IFREG};
 use crate::mm::frame;
-use crate::sync::SpinLock;
+use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
 
 const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -39,7 +39,12 @@ struct Fat32Fs {
     root_clus: u32,
     total_clus: u32,
     next_free: core::sync::atomic::AtomicU32,
-    io_lock: SpinLock<()>,
+    /// One operation on the filesystem at a time. Held across block I/O, so it sleeps. Never held
+    /// across a user copy: the page fault can be on a mapped file of this filesystem, and `get_page`
+    /// takes it too. Taken with `lock`.
+    io_lock: SleepMutex<()>,
+    /// Held while waiting for `io_lock`, see `lock`.
+    turn: SleepMutex<()>,
 }
 
 #[derive(Clone)]
@@ -53,6 +58,14 @@ struct FatDirEntry {
 }
 
 impl Fat32Fs {
+    /// Take `io_lock` in turn. A `SleepMutex` goes to whoever tries first, and a task that releases it
+    /// and wants it again is always faster than one that has to wake up, so a long read would keep
+    /// everybody else out. Here that task finds `turn` held by the one that waits.
+    fn lock(&self) -> SleepMutexGuard<'_, ()> {
+        let _turn = self.turn.lock();
+        self.io_lock.lock()
+    }
+
     fn read_bytes(&self, off: u64, dst: &mut [u8]) -> KResult<()> {
         let bs = self.dev.block_size() as u64;
         let mut done = 0usize;
@@ -313,10 +326,10 @@ fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
+#[derive(Clone, Copy)]
 struct FatNodeState {
     first_clus: u32,
     size: u32,
-    chain: Vec<u32>,
 }
 
 struct Fat32Inode {
@@ -325,7 +338,10 @@ struct Fat32Inode {
     is_dir: bool,
     dir_clus: u32,
     entry_off: Option<usize>,
+    /// Held only to copy the fields out or in, never across I/O. Changed only under `io_lock`.
     state: SpinLock<FatNodeState>,
+    /// The file's clusters, read from the FAT on first use (empty until then). Taken after `io_lock`.
+    chain: SleepMutex<Vec<u32>>,
 }
 
 impl Fat32Inode {
@@ -341,17 +357,19 @@ impl Fat32Inode {
             is_dir: e.is_dir,
             dir_clus: e.dir_clus,
             entry_off: Some(e.entry_off),
-            state: SpinLock::new(FatNodeState { first_clus: e.first_clus, size: e.size, chain: Vec::new() }),
+            state: SpinLock::new(FatNodeState { first_clus: e.first_clus, size: e.size }),
+            chain: SleepMutex::new(Vec::new()),
         })
     }
 
     fn read_slice(&self, off: u64, dst: &mut [u8]) -> KResult<usize> {
-        let _g = self.fs.io_lock.lock();
-        let mut st = self.state.lock();
-        let (first_clus, size) = (st.first_clus, st.size as u64);
+        let _g = self.fs.lock();
+        let mut chain = self.chain.lock();
+        let FatNodeState { first_clus, size } = *self.state.lock();
+        let size = size as u64;
         if off >= size || dst.is_empty() || first_clus < 2 { return Ok(0); }
-        if st.chain.is_empty() {
-            st.chain = self.fs.chain_of(first_clus)?;
+        if chain.is_empty() {
+            *chain = self.fs.chain_of(first_clus)?;
         }
         let want = dst.len().min((size - off) as usize);
         let cb = self.fs.clus_bytes as u64;
@@ -360,12 +378,12 @@ impl Fat32Inode {
             let cur = off + done as u64;
             let ci = (cur / cb) as usize;
             let co = (cur % cb) as usize;
-            let Some(&c) = st.chain.get(ci) else { break };
+            let Some(&c) = chain.get(ci) else { break };
             // Coalesce contiguous clusters into one single block read!
             let mut run = 1usize;
             if co == 0 {
-                while ci + run < st.chain.len()
-                    && st.chain[ci + run] == c + run as u32
+                while ci + run < chain.len()
+                    && chain[ci + run] == c + run as u32
                     && (run + 1) * self.fs.clus_bytes <= (want - done)
                     && (run + 1) * self.fs.clus_bytes <= 256 * 1024
                 {
@@ -377,6 +395,58 @@ impl Fat32Inode {
             done += take;
         }
         Ok(done)
+    }
+
+    /// Write `src`, already in kernel memory, at `off`; `off + src.len()` fits the 32-bit file size.
+    fn write_slice(&self, off: u64, src: &[u8]) -> KResult<()> {
+        let _g = self.fs.lock();
+        let mut chain = self.chain.lock();
+        let FatNodeState { mut first_clus, mut size } = *self.state.lock();
+        let end = off + src.len() as u64;
+
+        let cb = self.fs.clus_bytes as u64;
+        let need_clus = end.div_ceil(cb) as usize;
+        if chain.is_empty() && first_clus >= 2 {
+            *chain = self.fs.chain_of(first_clus)?;
+        }
+        while chain.len() < need_clus {
+            let prev = chain.last().copied();
+            let c = self.fs.alloc_cluster(prev, false)?;
+            if first_clus == 0 {
+                first_clus = c;
+                self.state.lock().first_clus = c;
+            }
+            chain.push(c);
+        }
+
+        let mut done = 0usize;
+        while done < src.len() {
+            let cur = off + done as u64;
+            let ci = (cur / cb) as usize;
+            let co = (cur % cb) as usize;
+            let c = chain[ci];
+            let mut run = 1usize;
+            if co == 0 {
+                while ci + run < chain.len()
+                    && chain[ci + run] == c + run as u32
+                    && (run + 1) * self.fs.clus_bytes <= (src.len() - done)
+                {
+                    run += 1;
+                }
+            }
+            let take = (src.len() - done).min(run * self.fs.clus_bytes - co);
+            self.fs.write_bytes(self.fs.clus_off(c) + co as u64, &src[done..done + take])?;
+            done += take;
+        }
+
+        if end as u32 > size {
+            size = end as u32;
+            self.state.lock().size = size;
+        }
+        if let Some(eoff) = self.entry_off {
+            self.fs.update_dir_entry(self.dir_clus, eoff, first_clus, size)?;
+        }
+        Ok(())
     }
 }
 
@@ -413,49 +483,20 @@ impl Inode for Fat32Inode {
     fn write_at(&self, off: u64, src: &IoSrc, _file: Option<&File>) -> KResult<usize> {
         if self.is_dir { return Err(EISDIR); }
         if src.len() == 0 { return Ok(0); }
-        let _g = self.fs.io_lock.lock();
-        let mut st = self.state.lock();
         let end = off.checked_add(src.len() as u64).ok_or(EFBIG)?;
         if end > u32::MAX as u64 { return Err(EFBIG); }
 
-        let cb = self.fs.clus_bytes as u64;
-        let need_clus = end.div_ceil(cb) as usize;
-        if st.chain.is_empty() && st.first_clus >= 2 {
-            st.chain = self.fs.chain_of(st.first_clus)?;
-        }
-        while st.chain.len() < need_clus {
-            let prev = st.chain.last().copied();
-            let c = self.fs.alloc_cluster(prev, false)?;
-            if st.first_clus == 0 { st.first_clus = c; }
-            st.chain.push(c);
-        }
-
+        // Each piece is copied from the caller before `io_lock` is taken (see there).
         let mut tmp = vec![0u8; src.len().min(256 * 1024)];
         let mut done = 0usize;
         while done < src.len() {
-            let cur = off + done as u64;
-            let ci = (cur / cb) as usize;
-            let co = (cur % cb) as usize;
-            let c = st.chain[ci];
-            let mut run = 1usize;
-            if co == 0 {
-                while ci + run < st.chain.len()
-                    && st.chain[ci + run] == c + run as u32
-                    && (run + 1) * self.fs.clus_bytes <= (src.len() - done)
-                    && (run + 1) * self.fs.clus_bytes <= tmp.len()
-                {
-                    run += 1;
-                }
+            let n = (src.len() - done).min(tmp.len());
+            let r = src.get(done, &mut tmp[..n]).and_then(|()| self.write_slice(off + done as u64, &tmp[..n]));
+            match r {
+                Ok(()) => done += n,
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
             }
-            let take = (src.len() - done).min(run * self.fs.clus_bytes - co).min(tmp.len());
-            src.get(done, &mut tmp[..take])?;
-            self.fs.write_bytes(self.fs.clus_off(c) + co as u64, &tmp[..take])?;
-            done += take;
-        }
-
-        if end as u32 > st.size { st.size = end as u32; }
-        if let Some(eoff) = self.entry_off {
-            self.fs.update_dir_entry(self.dir_clus, eoff, st.first_clus, st.size)?;
         }
         Ok(done)
     }
@@ -466,16 +507,18 @@ impl Inode for Fat32Inode {
 
     fn truncate(&self, len: u64) -> KResult<()> {
         if self.is_dir { return Err(EISDIR); }
-        let _g = self.fs.io_lock.lock();
-        let mut st = self.state.lock();
-        if len == 0 && st.first_clus >= 2 {
-            self.fs.free_chain(st.first_clus)?;
-            st.first_clus = 0;
-            st.chain.clear();
+        let _g = self.fs.lock();
+        let mut chain = self.chain.lock();
+        let FatNodeState { mut first_clus, .. } = *self.state.lock();
+        if len == 0 && first_clus >= 2 {
+            self.fs.free_chain(first_clus)?;
+            first_clus = 0;
+            chain.clear();
         }
-        st.size = len.min(u32::MAX as u64) as u32;
+        let size = len.min(u32::MAX as u64) as u32;
+        *self.state.lock() = FatNodeState { first_clus, size };
         if let Some(eoff) = self.entry_off {
-            self.fs.update_dir_entry(self.dir_clus, eoff, st.first_clus, st.size)?;
+            self.fs.update_dir_entry(self.dir_clus, eoff, first_clus, size)?;
         }
         Ok(())
     }
@@ -492,7 +535,7 @@ impl Inode for Fat32Inode {
 
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         if !self.is_dir { return Err(ENOTDIR); }
-        let _g = self.fs.io_lock.lock();
+        let _g = self.fs.lock();
         let clus = self.state.lock().first_clus;
         for e in self.fs.parse_dir(clus)? {
             if eq_ci(&e.name, name) {
@@ -504,7 +547,7 @@ impl Inode for Fat32Inode {
 
     fn readdir(&self, pos: u64) -> KResult<Option<(DirEntry, u64)>> {
         if !self.is_dir { return Err(ENOTDIR); }
-        let _g = self.fs.io_lock.lock();
+        let _g = self.fs.lock();
         let clus = self.state.lock().first_clus;
         let entries = self.fs.parse_dir(clus)?;
         let idx = pos as usize;
@@ -526,7 +569,7 @@ impl Inode for Fat32Inode {
     fn create(&self, name: &[u8], mode: u32, _rdev: u64) -> KResult<Arc<dyn Inode>> {
         if !self.is_dir { return Err(ENOTDIR); }
         let is_dir = (mode & S_IFMT) == S_IFDIR;
-        let _g = self.fs.io_lock.lock();
+        let _g = self.fs.lock();
         let dir_clus = self.state.lock().first_clus;
         if self.fs.parse_dir(dir_clus)?.iter().any(|e| eq_ci(&e.name, name)) {
             return Err(EEXIST);
@@ -638,7 +681,7 @@ impl Inode for Fat32Inode {
 
     fn unlink(&self, name: &[u8], dir: bool) -> KResult<()> {
         if !self.is_dir { return Err(ENOTDIR); }
-        let _g = self.fs.io_lock.lock();
+        let _g = self.fs.lock();
         let dir_clus = self.state.lock().first_clus;
         let entries = self.fs.parse_dir(dir_clus)?;
         let Some(e) = entries.into_iter().find(|x| eq_ci(&x.name, name)) else {
@@ -711,7 +754,8 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         root_clus,
         total_clus,
         next_free: core::sync::atomic::AtomicU32::new(2),
-        io_lock: SpinLock::new(()),
+        io_lock: SleepMutex::new(()),
+        turn: SleepMutex::new(()),
     });
     Ok(Arc::new(Fat32Inode {
         fs,
@@ -719,6 +763,7 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         is_dir: true,
         dir_clus: root_clus,
         entry_off: None,
-        state: SpinLock::new(FatNodeState { first_clus: root_clus, size: 0, chain: Vec::new() }),
+        state: SpinLock::new(FatNodeState { first_clus: root_clus, size: 0 }),
+        chain: SleepMutex::new(Vec::new()),
     }) as Arc<dyn Inode>)
 }
