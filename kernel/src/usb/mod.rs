@@ -485,6 +485,8 @@ pub(super) fn teardown_slot(
     crate::sound::usb_audio::disconnect(slot);
     uvc::disconnect(slot);
     hid::disconnect(slot);
+    // Before the slot is disabled, after which the controller can give it to another device.
+    msc::disconnect(ctrl, slot);
     ctrl.disable_slot(slot);
     unregister_sysfs_device(sysfs_pair, sys_name, 1, devnum);
 }

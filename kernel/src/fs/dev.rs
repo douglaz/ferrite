@@ -120,6 +120,11 @@ pub fn unlink(name: &[u8]) -> KResult<()> {
     }
     Err(EINVAL)
 }
+/// Remove the block device node `name` (directly in /dev) if its device number is `rdev`;
+/// ENODEV if the node there is another device's. One step: see `TmpDir::remove_dev_node`.
+pub fn unlink_blk(name: &[u8], rdev: u64) -> KResult<()> {
+    DEVDIR.get().remove_dev_node(name, S_IFBLK, rdev)
+}
 
 /// `/dev/console` alias wrapping `tty::console()` with its own (dev, ino, rdev=5:1)
 /// so `stat("/dev/console")` matches `fstat(open("/dev/console"))` (needed by `ttyname(3)`).

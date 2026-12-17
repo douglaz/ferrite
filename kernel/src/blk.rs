@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::errno::*;
 use crate::fs::{self, dev::mkdev, File, Inode, IoBuf, IoSrc, Stat, S_IFBLK};
 use crate::mm::{p2v, uaccess};
@@ -155,6 +156,11 @@ struct BlkInode {
     major: u64,
     minor: u64,
     ino: u64,
+    /// Its name in /dev (`sda1`), for `unregister`.
+    name: String,
+    /// `register_one` created that node. False when the name was already taken (the node there
+    /// is another disk's) or the device number does not fit one.
+    owns_node: AtomicBool,
 }
 
 impl Inode for BlkInode {
@@ -311,9 +317,19 @@ fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice
         major,
         minor,
         ino: fs::alloc_ino(),
+        name: String::from(dev_name),
+        owns_node: AtomicBool::new(false),
     });
-    DISKS.lock().push(inode);
-    let _ = fs::dev::mknod(dev_name.as_bytes(), S_IFBLK | 0o660, mkdev(major, minor));
+    DISKS.lock().push(inode.clone());
+    // Minors are 8 bits wide (`mkdev`, `open_blk`). A larger one, from the 17th SCSI disk on,
+    // would give the node another device's number: 2048, the 129th disk's, reads as 8:0, the first
+    // disk. Such a disk gets no node.
+    let rdev = mkdev(major, minor);
+    if rdev >> 8 != major || rdev & 0xff != minor {
+        crate::println!("blk: no /dev/{}: device number {}:{} does not fit", dev_name, major, minor);
+    } else if fs::dev::mknod(dev_name.as_bytes(), S_IFBLK | 0o660, rdev).is_ok() {
+        inode.owns_node.store(true, Ordering::Release);
+    }
     let mib = (dev.num_blocks() * dev.block_size() as u64) / (1024 * 1024);
     crate::println!(
         "blk: /dev/{} -> {} ({} sectors x {} B, {} MiB)",
@@ -452,4 +468,25 @@ pub fn register(dev: Arc<dyn BlockDevice>) -> String {
         format!("sd{}{}", letter(idx / 26 - 1), letter(idx % 26))
     };
     register_named(&dev_name, SD_MAJORS[idx / 16], (idx % 16) as u64 * 16, dev)
+}
+
+/// Remove a disk added by `register` and its partitions: their /dev nodes go, and opening
+/// their device numbers fails with ENXIO. Files already open keep their inode, and so the
+/// driver's device object, whose I/O the driver now refuses. A node is unlinked only if this
+/// disk created it and it still has this disk's device number: names can repeat (the 257th disk
+/// is `sda` again), and the node under a repeated name belongs to the disk that had it first.
+pub fn unregister(dev: &Arc<dyn BlockDevice>) {
+    let removed: Vec<Arc<BlkInode>> = {
+        let mut disks = DISKS.lock();
+        let Some((major, base)) = disks.iter().find(|d| Arc::ptr_eq(&d.dev, dev)).map(|d| (d.major, d.minor)) else { return };
+        let (gone, keep) = disks.drain(..).partition(|d| d.major == major && d.minor >= base && d.minor < base + 16);
+        *disks = keep;
+        gone
+    };
+    for d in removed {
+        let rdev = mkdev(d.major, d.minor);
+        if d.owns_node.load(Ordering::Acquire) && fs::dev::unlink_blk(d.name.as_bytes(), rdev).is_ok() {
+            crate::println!("blk: /dev/{} removed", d.name);
+        }
+    }
 }

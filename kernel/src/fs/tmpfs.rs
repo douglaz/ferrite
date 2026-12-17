@@ -392,6 +392,24 @@ impl TmpDir {
         e.remove(name);
         self.len.store(e.by_name.len(), Ordering::Relaxed);
     }
+    /// Remove the device node `name` if its type (`S_IFBLK` or `S_IFCHR`) and device number match;
+    /// ENODEV if the entry there is anything else. Looked up, checked and removed under one hold
+    /// of the directory lock: no rename can put another entry there in between.
+    pub fn remove_dev_node(&self, name: &[u8], kind: u32, rdev: u64) -> KResult<()> {
+        let removed = {
+            let _vfs = super::VFS_BRLOCK.write();
+            let e = unsafe { self.entries_mut() };
+            let node = e.get(name).ok_or(ENOENT)?.as_any().downcast_ref::<DevNode>().ok_or(ENODEV)?;
+            let (mode, r) = { let m = node.meta.read(); (m.mode, m.rdev) };
+            if mode & S_IFMT != kind || r != rdev { return Err(ENODEV) }
+            let i = e.remove(name);
+            self.len.store(e.by_name.len(), Ordering::Relaxed);
+            i
+        };
+        drop(removed);
+        self.touch();
+        Ok(())
+    }
     fn touch(&self) { let t = now_ts(); let mut m = self.meta.write(); m.mtime = t; m.ctime = t; }
     /// Walk a clean relative sub-path of `TmpDir`s under ONE per-CPU `VFS_BRLOCK.read()`
     /// guard — zero intermediate `Arc` refcount bumps, zero `MOUNTS` locks, and zero

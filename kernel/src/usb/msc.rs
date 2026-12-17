@@ -16,6 +16,9 @@ const MAX_XFER: usize = 64 * 1024;
 struct UsbMsc {
     xhci: Arc<Xhci>,
     slot: u8,
+    /// Unplugged: every later command fails with ENODEV before anything is sent. A disk
+    /// plugged in later, even on the same slot, gets a new object; open files keep this one.
+    gone: AtomicBool,
     in_dci: u8,
     out_dci: u8,
     name: String,
@@ -49,6 +52,9 @@ impl UsbMsc {
     /// transfer length less the residue, or the bytes moved where residues are ignored.
     fn scsi_cmd(&self, cdb: &[u8], data_in: bool, data: &mut [u8], exact: bool) -> KResult<usize> {
         let _g = self.io_lock.lock();
+        // Checked under io_lock, which `disconnect` takes after setting it and before the
+        // slot is disabled: no command of a removed disk reaches the slot's next device.
+        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
         let tag = self.tag.fetch_add(1, Ordering::Relaxed) + 1;
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIG.to_le_bytes());
@@ -136,6 +142,7 @@ impl BlockDevice for UsbMsc {
     fn block_size(&self) -> u32 { self.block_size }
     fn num_blocks(&self) -> u64 { self.num_blocks }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()> {
+        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
         let bs = self.block_size as usize;
         if buf.len() % bs != 0 { return Err(EINVAL) }
         let mut rem = buf.len() / bs;
@@ -153,6 +160,8 @@ impl BlockDevice for UsbMsc {
         Ok(())
     }
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        // Before any data is copied for the device, whatever its block size was.
+        if self.gone.load(Ordering::Acquire) { return Err(ENODEV) }
         let bs = self.block_size as usize;
         if buf.len() % bs != 0 { return Err(EINVAL) }
         let mut rem = buf.len() / bs;
@@ -170,6 +179,30 @@ impl BlockDevice for UsbMsc {
             rem -= cnt as usize;
         }
         Ok(())
+    }
+}
+
+/// Every registered disk, for `disconnect`.
+static DEVICES: SpinLock<alloc::vec::Vec<Arc<UsbMsc>>> = SpinLock::new(alloc::vec::Vec::new());
+
+/// The device on `slot` of `xhci` is gone (unplugged, or behind a hub that went). Called
+/// before the slot is disabled: mark each disk there gone, let a command in flight finish
+/// (`io_lock`), then remove its /dev nodes. Files still open get ENODEV from then on. Sleeps.
+pub fn disconnect(xhci: &Arc<Xhci>, slot: u8) {
+    let removed = {
+        let mut devs = DEVICES.lock();
+        let (gone, keep): (alloc::vec::Vec<_>, _) = devs.drain(..).partition(|m| m.slot == slot && Arc::ptr_eq(&m.xhci, xhci));
+        *devs = keep;
+        gone
+    };
+    for m in removed {
+        m.gone.store(true, Ordering::Release);
+        // Not `lock()`: the command in flight waits for the controller, which serves one transfer at
+        // a time. Behind slow transfers of other devices that can take longer than the 5 seconds after
+        // which a spinlock's waiter panics. Commands that come later see `gone` and end at once.
+        while m.io_lock.try_lock().is_none() { xhci.sleep_ms(1); }
+        crate::println!("usb-msc: {} on slot {} unplugged", m.name, slot);
+        blk::unregister(&(m as Arc<dyn BlockDevice>));
     }
 }
 
@@ -197,6 +230,7 @@ pub fn attach(
     let tmp = UsbMsc {
         xhci: xhci.clone(),
         slot,
+        gone: AtomicBool::new(false),
         in_dci,
         out_dci,
         name: product_name.clone(),
@@ -263,6 +297,7 @@ pub fn attach(
     let msc = Arc::new(UsbMsc {
         xhci: xhci.clone(),
         slot,
+        gone: AtomicBool::new(false),
         in_dci,
         out_dci,
         name: label,
@@ -272,5 +307,6 @@ pub fn attach(
         io_lock: SpinLock::new(()),
         ignore_residue: AtomicBool::new(tmp.ignore_residue.load(Ordering::Relaxed)),
     });
+    DEVICES.lock().push(msc.clone());
     blk::register(msc);
 }
