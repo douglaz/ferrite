@@ -19,7 +19,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::uaccess;
-use crate::sync::SleepMutex;
+use crate::sync::{SleepMutex, SleepMutexGuard};
 use crate::task::wait::WaitQueue;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -277,10 +277,39 @@ impl core::ops::Deref for SmallPath {
     }
 }
 
+/// A file description's position: a sleeping lock for whoever reads or moves it, and a copy of its value, which
+/// every holder leaves behind as it lets go. The copy is read without the lock (procfs `fdinfo`), so a reader
+/// that holds the lock, such as a copy whose source is the `fdinfo` of its own destination, never waits for itself.
+pub struct FilePos {
+    lock: SleepMutex<u64>,
+    snapshot: AtomicU64,
+}
+impl FilePos {
+    const fn new() -> Self { Self { lock: SleepMutex::new(0), snapshot: AtomicU64::new(0) } }
+    #[inline] pub fn lock(&self) -> PosGuard<'_> { PosGuard { pos: self.lock.lock(), snapshot: &self.snapshot } }
+    /// The position as its last holder left it, without the lock.
+    #[inline] pub fn get(&self) -> u64 { self.snapshot.load(Ordering::Acquire) }
+}
+pub struct PosGuard<'a> {
+    pos: SleepMutexGuard<'a, u64>,
+    snapshot: &'a AtomicU64,
+}
+impl core::ops::Deref for PosGuard<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 { &self.pos }
+}
+impl core::ops::DerefMut for PosGuard<'_> {
+    fn deref_mut(&mut self) -> &mut u64 { &mut self.pos }
+}
+impl Drop for PosGuard<'_> {
+    /// Before the lock goes: every change is in the copy by the time anyone else can make another.
+    fn drop(&mut self) { self.snapshot.store(*self.pos, Ordering::Release) }
+}
+
 /// An open file description.
 pub struct File {
     pub inode: Arc<dyn Inode>,
-    pub pos: SleepMutex<u64>,
+    pub pos: FilePos,
     pub flags: AtomicU32,
     pub path: SmallPath,
     pub kind: u32,
@@ -296,7 +325,7 @@ impl File {
         let kind = inode.kind();
         let seekable = inode.seekable();
         let no_pos = kind == S_IFCHR || !seekable;
-        Ok(Arc::new(File { inode, pos: SleepMutex::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path: path.into(), kind, seekable, no_pos }))
+        Ok(Arc::new(File { inode, pos: FilePos::new(), flags: AtomicU32::new(flags & !O_CLOEXEC), path: path.into(), kind, seekable, no_pos }))
     }
     /// Fast path for `S_IFREG` opens where `kind` is already known and seekable.
     #[inline]
@@ -304,7 +333,7 @@ impl File {
         if flags & O_ACCMODE != O_RDONLY && flags & O_PATH == 0 {
             inode.on_open(flags)?;
         }
-        Ok(Arc::new(File { inode, pos: SleepMutex::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path, kind: S_IFREG, seekable: true, no_pos: false }))
+        Ok(Arc::new(File { inode, pos: FilePos::new(), flags: AtomicU32::new(flags & !O_CLOEXEC), path, kind: S_IFREG, seekable: true, no_pos: false }))
     }
     #[inline] pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
     // Access mode 3 (both bits set) opens a descriptor for ioctl only: neither readable nor writable.
@@ -334,6 +363,75 @@ impl File {
             inotify::notify_inode(&self.inode, inotify::IN_MODIFY, 0, &[]);
         }
         Ok(n)
+    }
+
+    /// Copy up to `count` bytes from this file to `out`, a piece at a time (`sendfile`, `copy_file_range`).
+    /// Each side reads or writes from the offset given for it, or else from its file's position, and moves on
+    /// only by the bytes that reached `out`. The positions in use are held for the whole copy, two of them in
+    /// one order whichever file is which; a file on both sides has one position, which ends after the bytes
+    /// written, as on Linux. An error after some bytes were copied ends the copy, which returns their count.
+    pub fn copy_to(&self, at: Option<&mut i64>, out: &File, to: Option<&mut i64>, count: usize) -> KResult<usize> {
+        if !self.readable() || !out.writable() { return Err(EBADF) }
+        if at.as_deref().is_some_and(|&o| o < 0) || to.as_deref().is_some_and(|&o| o < 0) { return Err(EINVAL) }
+        let same = core::ptr::eq(self, out);
+        let in_pos = at.is_none() && !self.no_pos;
+        let out_pos = to.is_none() && !out.no_pos;
+        let (gi, go) = match (in_pos, out_pos && !(same && in_pos)) {
+            (true, true) if (self as *const File) < (out as *const File) => {
+                let a = self.pos.lock();
+                (Some(a), Some(out.pos.lock()))
+            }
+            (true, true) => {
+                let b = out.pos.lock();
+                (Some(self.pos.lock()), Some(b))
+            }
+            (true, false) => (Some(self.pos.lock()), None),
+            (false, true) => (None, Some(out.pos.lock())),
+            (false, false) => (None, None),
+        };
+        let mut icur = match (&at, &gi) { (Some(o), _) => **o as u64, (None, Some(g)) => **g, _ => 0 };
+        let mut ocur = match (&to, &go) {
+            (Some(o), _) => **o as u64,
+            (None, Some(g)) => **g,
+            _ if same && in_pos && out_pos => icur,
+            _ => 0,
+        };
+        // A side with neither an offset nor a position (a pipe, a device) reads or writes at 0.
+        let (in_fixed, out_fixed) = (at.is_none() && !in_pos, to.is_none() && !out_pos);
+        let append = out_pos && out.flags() & O_APPEND != 0;
+        let mut buf = alloc::vec![0u8; count.min(65536)];
+        let mut total = 0usize;
+        let mut err = None;
+        while total < count {
+            let want = (count - total).min(buf.len());
+            let n = match self.inode.read_at(if in_fixed { 0 } else { icur }, &mut IoBuf::K(&mut buf[..want]), Some(self)) {
+                Ok(n) => n,
+                Err(e) => { err = Some(e); break }
+            };
+            if n == 0 { break }
+            if append { ocur = out.inode.stat().size; }
+            let w = match out.inode.write_at(if out_fixed { 0 } else { ocur }, &IoSrc::K(&buf[..n]), Some(out)) {
+                Ok(w) => w,
+                Err(e) => { err = Some(e); break }
+            };
+            if w > 0 && inotify::has_watches() {
+                inotify::notify_inode(&out.inode, inotify::IN_MODIFY, 0, &[]);
+            }
+            total += w;
+            ocur += w as u64;
+            // One description on both sides in append mode has one position, now past the bytes just written:
+            // the next read starts there, not at the bytes this copy appended.
+            icur = if same && in_pos && append { ocur } else { icur + w as u64 };
+            if w < n { break }
+        }
+        if let Some(mut g) = gi { *g = if go.is_none() && same && out_pos { ocur } else { icur }; }
+        if let Some(mut g) = go { *g = ocur; }
+        if let Some(o) = at { *o = icur as i64; }
+        if let Some(o) = to { *o = ocur as i64; }
+        match err {
+            Some(e) if total == 0 => Err(e),
+            _ => Ok(total),
+        }
     }
 }
 impl Drop for File {

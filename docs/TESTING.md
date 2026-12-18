@@ -40,6 +40,7 @@ SMP=8 ./scripts/fuzz-smp.sh
 ./scripts/gpt-ext4-root-smoke.sh             # Direct GPT NVMe ext4 root boot (no initramfs) + e2fsck
 ./scripts/nvme-fs-smoke.sh                   # NVMe sequential read, ext4 ELF exec, R/W FAT32
 ./scripts/nvme-fence-smoke.sh                # Read-only default and nvme.rw= partition write fence
+./scripts/fat32-smoke.sh                     # USB FAT32: write from a mapping, two opens, full disk
 USERLAND=$(./scripts/fetch-userland.sh) && "$USERLAND/rootfs/mkrootfs.sh" build/root.img
 
 # Desktop and audio

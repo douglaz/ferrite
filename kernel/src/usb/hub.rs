@@ -92,7 +92,13 @@ fn reset_downstream_port(ctrl: &Arc<Xhci>, hub_slot: u8, hub_speed: u8, hp: u8, 
     if (status & 2 == 0) || hub_speed < 4 || force_reset {
         let rst = [0x23, 0x03, 4, 0, hp, 0, 0, 0]; // SET_FEATURE(PORT_RESET)
         if ctrl.control_xfer(hub_slot, rst, false, &mut []).is_err() { return None }
-        ctrl.sleep_ms(60);
+        // A hub may take longer than the 10 to 20 ms the standard gives it: up to 500 ms.
+        for _ in 0..25 {
+            ctrl.sleep_ms(20);
+            if ctrl.control_xfer(hub_slot, get_st, true, &mut st).is_err() { return None }
+            // C_PORT_RESET set, or PORT_ENABLE with PORT_RESET over
+            if st[2] & (1 << 4) != 0 || st[0] & 0x12 == 0x02 { break }
+        }
         let clr = [0x23, 0x01, 20, 0, hp, 0, 0, 0]; // CLEAR_FEATURE(C_PORT_RESET)
         let _ = ctrl.control_xfer(hub_slot, clr, false, &mut []);
         if ctrl.control_xfer(hub_slot, get_st, true, &mut st).is_err() { return None }
@@ -179,17 +185,25 @@ pub fn attach(
 
     let mut child_slots = BTreeMap::new();
     for hp in 1..=nports {
-        let Some(child_speed) = reset_downstream_port(ctrl, slot, speed, hp, false) else { continue };
+        let mut st = [0u8; 4];
+        if ctrl.control_xfer(slot, [0xA3, 0x00, 0, 0, hp, 0, 4, 0], true, &mut st).is_err() || st[0] & 1 == 0 {
+            continue; // nothing connected
+        }
         let child_route = route_string | ((hp as u32 & 0xf) << (depth * 4));
         // xHCI 1.2 §6.2.2: TT Hub Slot/Port for a LS/FS downstream device MUST be
         // the nearest upstream High-Speed hub (including nested HS hubs like 1-8 -> 1-8.2).
         let (tt_slot, tt_port) = if speed == 3 { (slot, hp) } else { (parent_hub_slot, parent_port) };
         let child_name = format!("{}.{}", sys_name, hp);
-        if let Some((cslot, cdevnum)) = super::enumerate_device(
-            ctrl, sysfs_dirs, root_port, child_route, depth + 1,
-            child_speed, tt_slot, tt_port, child_name.clone(), next_devnum,
-        ) {
-            child_slots.insert(hp, (cslot, child_name, cdevnum));
+        for attempt in 0..3u8 {
+            ctrl.sleep_ms(200 * attempt as u64);
+            let Some(child_speed) = reset_downstream_port(ctrl, slot, speed, hp, attempt > 0) else { continue };
+            if let Some((cslot, cdevnum)) = super::enumerate_device(
+                ctrl, sysfs_dirs, root_port, child_route, depth + 1,
+                child_speed, tt_slot, tt_port, child_name.clone(), next_devnum,
+            ) {
+                child_slots.insert(hp, (cslot, child_name, cdevnum));
+                break;
+            }
         }
     }
 

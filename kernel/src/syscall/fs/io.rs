@@ -205,22 +205,7 @@ pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
     let fi = file(inp)?;
     let fo = file(out)?;
     let mut off: Option<i64> = if offp != 0 { Some(uaccess::read(offp)?) } else { None };
-    // read_at/write_at below bypass File::read/File::write and their mode checks.
-    if !fi.readable() || !fo.writable() { return Err(EBADF) }
-    let mut buf = alloc::vec![0u8; count.min(65536)];
-    let mut total = 0usize;
-    while total < count {
-        let want = (count - total).min(buf.len());
-        let n = match off {
-            Some(o) => fi.inode.read_at(o as u64, &mut IoBuf::K(&mut buf[..want]), Some(&fi))?,
-            None => fi.read(&mut IoBuf::K(&mut buf[..want]))?,
-        };
-        if n == 0 { break }
-        let w = fo.write(&IoSrc::K(&buf[..n]))?;
-        total += w;
-        if let Some(o) = off.as_mut() { *o += w as i64; }
-        if w < n { break }
-    }
+    let total = fi.copy_to(off.as_mut(), &fo, None, count)?;
     if let Some(o) = off { uaccess::write(offp, &o)?; }
     Ok(total as i64)
 }
@@ -230,26 +215,7 @@ pub fn sys_copy_file_range(fdin: i32, offin: u64, fdout: i32, offout: u64, len: 
     let fo = file(fdout)?;
     let mut oi: Option<i64> = if offin != 0 { Some(uaccess::read(offin)?) } else { None };
     let mut oo: Option<i64> = if offout != 0 { Some(uaccess::read(offout)?) } else { None };
-    // read_at/write_at below bypass File::read/File::write and their mode checks.
-    if !fi.readable() || !fo.writable() { return Err(EBADF) }
-    let mut buf = alloc::vec![0u8; len.min(65536)];
-    let mut total = 0;
-    while total < len {
-        let want = (len - total).min(buf.len());
-        let n = match oi {
-            Some(o) => fi.inode.read_at(o as u64, &mut IoBuf::K(&mut buf[..want]), Some(&fi))?,
-            None => fi.read(&mut IoBuf::K(&mut buf[..want]))?,
-        };
-        if n == 0 { break }
-        let w = match oo {
-            Some(o) => fo.inode.write_at(o as u64, &IoSrc::K(&buf[..n]), Some(&fo))?,
-            None => fo.write(&IoSrc::K(&buf[..n]))?,
-        };
-        total += w;
-        if let Some(o) = oi.as_mut() { *o += w as i64; }
-        if let Some(o) = oo.as_mut() { *o += w as i64; }
-        if w < n { break }
-    }
+    let total = fi.copy_to(oi.as_mut(), &fo, oo.as_mut(), len)?;
     if let Some(o) = oi { uaccess::write(offin, &o)?; }
     if let Some(o) = oo { uaccess::write(offout, &o)?; }
     Ok(total as i64)

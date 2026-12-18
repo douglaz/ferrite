@@ -15,6 +15,10 @@ extern crate alloc;
 #[allow(dead_code)]
 mod hid_parse;
 
+#[cfg(test)]
+#[path = "../../../kernel/src/sync/sleep_state.rs"]
+mod sleep_state;
+
 #[cfg(kani)]
 #[path = "../../../kernel/src/fs/crc32.rs"]
 #[allow(dead_code)]
@@ -111,7 +115,7 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-    use loom::sync::{Arc, Mutex};
+    use loom::sync::{Arc, Condvar, Mutex};
     use loom::thread;
 
     // -------------------------------------------------------------------------
@@ -393,86 +397,121 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 4. SleepMutex Dekker Protocol (`kernel/src/sync.rs`)
+    // 4. SleepMutex ticket queue (`kernel/src/sync.rs`)
     // -------------------------------------------------------------------------
-    // Mirrors `SleepMutex::lock` (`locked` CAS + `waiters` `SeqCst` + re-check)
-    // and `SleepMutexGuard::drop` (`locked.store(false, SeqCst)` + `waiters.load(SeqCst)`).
+    // Runs the kernel's own state steps (`kernel/src/sync/sleep_state.rs`) on one `AtomicU64`, as
+    // `SleepMutex::{lock, try_lock}` and `SleepMutexGuard::drop` do. A sleep is a wait for `wake_gen` to move:
+    // if an unlock missed a waiter, that wait never ends and Loom reports the deadlock.
+    use super::sleep_state as st;
+
+    struct Mtx {
+        state: AtomicU64,
+        /// The wait queue: a count of wake-ups, and the sleepers on it.
+        wake_gen: Mutex<u32>,
+        wq: Condvar,
+        /// Numbers whose holders have been through the critical section.
+        served: AtomicU64,
+        inside: AtomicUsize,
+    }
+    impl Mtx {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: AtomicU64::new(0),
+                wake_gen: Mutex::new(0),
+                wq: Condvar::new(),
+                served: AtomicU64::new(0),
+                inside: AtomicUsize::new(0),
+            })
+        }
+        fn step(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+            self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, f)
+        }
+        /// `SleepMutex::lock` for a task that can sleep; the number it was given.
+        fn lock(&self) -> u64 {
+            let mine = st::next(self.step(|s| Some(st::take_number(s))).unwrap());
+            loop {
+                // On the queue before looking, as `wait_uninterruptible` is
+                let seen = *self.wake_gen.lock().unwrap();
+                if self.step(|s| st::take_turn(s, mine)).is_ok() {
+                    return mine;
+                }
+                let mut g = self.wake_gen.lock().unwrap();
+                while *g == seen {
+                    g = self.wq.wait(g).unwrap();
+                }
+            }
+        }
+        /// `SleepMutex::try_lock`: the state it took the lock from.
+        fn try_lock(&self) -> Option<u64> {
+            self.step(st::try_take).ok()
+        }
+        fn enter(&self) {
+            assert_eq!(self.inside.fetch_add(1, Ordering::SeqCst), 0, "two holders at once");
+        }
+        /// `SleepMutexGuard::drop`.
+        fn unlock(&self) {
+            assert_eq!(self.inside.fetch_sub(1, Ordering::SeqCst), 1);
+            if st::queued(self.state.fetch_and(!st::HELD, Ordering::SeqCst)) {
+                *self.wake_gen.lock().unwrap() += 1;
+                self.wq.notify_all();
+            }
+        }
+    }
+
+    // Two queued `lock` callers, then the same two with a `try_lock` beside them. One holder at a time, in the
+    // order of the numbers, nobody left asleep; and `try_lock` only ever takes the lock when every number given
+    // out before it has been served, so it never goes ahead of a waiter.
     #[test]
-    fn sleep_mutex_dekker_mutual_exclusion_and_no_lost_wakeup() {
+    fn sleep_mutex_exclusion_order_try_lock_and_no_lost_wakeup() {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(3);
-        b.check(|| {
-            let locked = Arc::new(AtomicBool::new(false));
-            let waiters = Arc::new(AtomicU32::new(0));
-            let wake_gen = Arc::new(AtomicU32::new(0));
-            let active_owners = Arc::new(AtomicUsize::new(0));
-            let completed = Arc::new(AtomicUsize::new(0));
-
-            let spawn_worker = |locked: Arc<AtomicBool>,
-                                waiters: Arc<AtomicU32>,
-                                wake_gen: Arc<AtomicU32>,
-                                active_owners: Arc<AtomicUsize>,
-                                completed: Arc<AtomicUsize>| {
-                thread::spawn(move || {
-                    // Acquire
-                    loop {
-                        if locked
-                            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            break;
+        for with_try in [false, true] {
+            b.check(move || {
+                let m = Mtx::new();
+                let mut workers: Vec<_> = (0..2)
+                    .map(|_| {
+                        let m = Arc::clone(&m);
+                        thread::spawn(move || {
+                            let mine = m.lock();
+                            m.enter();
+                            assert_eq!(m.served.load(Ordering::SeqCst), mine);
+                            m.served.store(mine + 1, Ordering::SeqCst);
+                            m.unlock();
+                        })
+                    })
+                    .collect();
+                if with_try {
+                    let t = Arc::clone(&m);
+                    workers.push(thread::spawn(move || {
+                        if let Some(s) = t.try_lock() {
+                            t.enter();
+                            assert_eq!(t.served.load(Ordering::SeqCst), st::next(s), "try_lock went ahead of a waiter");
+                            t.unlock();
                         }
-                        waiters.fetch_add(1, Ordering::SeqCst);
-                        let seen_gen = wake_gen.load(Ordering::SeqCst);
-                        if locked
-                            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            waiters.fetch_sub(1, Ordering::Release);
-                            break;
-                        }
-                        // Sleep until woken by unlock (if unlock missed us, this would deadlock
-                        // and Loom would fail the test!)
-                        while wake_gen.load(Ordering::SeqCst) == seen_gen
-                            && locked.load(Ordering::SeqCst)
-                        {
-                            thread::yield_now();
-                        }
-                        waiters.fetch_sub(1, Ordering::Release);
-                    }
+                    }));
+                }
+                for w in workers {
+                    w.join().unwrap();
+                }
+                assert_eq!(m.served.load(Ordering::SeqCst), 2);
+                assert!(!st::held(m.state.load(Ordering::SeqCst)));
+                assert!(!st::queued(m.state.load(Ordering::SeqCst)));
+            });
+        }
+    }
 
-                    // Critical section: strict mutual exclusion
-                    assert_eq!(active_owners.fetch_add(1, Ordering::SeqCst), 0);
-                    completed.fetch_add(1, Ordering::Relaxed);
-                    assert_eq!(active_owners.fetch_sub(1, Ordering::SeqCst), 1);
-
-                    // Release (exact mirror of `SleepMutexGuard::drop`)
-                    locked.store(false, Ordering::SeqCst);
-                    if waiters.load(Ordering::SeqCst) != 0 {
-                        wake_gen.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-            };
-
-            let t1 = spawn_worker(
-                Arc::clone(&locked),
-                Arc::clone(&waiters),
-                Arc::clone(&wake_gen),
-                Arc::clone(&active_owners),
-                Arc::clone(&completed),
-            );
-            let t2 = spawn_worker(
-                Arc::clone(&locked),
-                Arc::clone(&waiters),
-                Arc::clone(&wake_gen),
-                Arc::clone(&active_owners),
-                Arc::clone(&completed),
-            );
-
-            t1.join().unwrap();
-            t2.join().unwrap();
-            assert_eq!(completed.load(Ordering::SeqCst), 2);
-        });
+    // The steps themselves, at the wrap of the numbers.
+    #[test]
+    fn sleep_state_wraps() {
+        let s = st::pack(false, st::MASK, st::MASK);
+        assert_eq!(st::try_take(s), Some(s | st::HELD));
+        let s = st::take_number(s);
+        assert_eq!(st::next(s), 0);
+        assert!(st::queued(s) && st::try_take(s).is_none());
+        let s = st::take_turn(s, st::MASK).unwrap();
+        assert!(st::held(s) && !st::queued(s) && st::turn(s) == 0);
+        assert_eq!(st::take_any(s), None);
+        assert_eq!(st::take_any(s & !st::HELD), Some(s));
     }
 
     // -------------------------------------------------------------------------

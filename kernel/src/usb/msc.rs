@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::blk::{self, BlockDevice};
 use crate::errno::*;
-use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
+use crate::sync::{SleepMutex, SpinLock};
 use super::xhci::{Xhci, EP_BULK_IN, EP_BULK_OUT};
 
 const CBW_SIG: u32 = 0x4342_5355; // "USBC"
@@ -33,6 +33,8 @@ enum Fail {
 struct UsbMsc {
     xhci: Arc<Xhci>,
     slot: u8,
+    /// The Bulk-Only interface, for its class reset.
+    iface: u8,
     /// Unplugged: every later command fails with ENODEV before anything is sent. A disk
     /// plugged in later, even on the same slot, gets a new object; open files keep this one.
     gone: AtomicBool,
@@ -42,14 +44,11 @@ struct UsbMsc {
     block_size: u32,
     num_blocks: u64,
     tag: AtomicU32,
-    /// One command at a time. It sleeps: a flush can hold it for `FLUSH_TIMEOUT_MS`, far longer
-    /// than a spinlock may be held with interrupts off. Taken with `lock`.
+    /// One Bulk-Only command at a time. A FIFO sleeping lock: a flush can hold it for `FLUSH_TIMEOUT_MS`.
     io_lock: SleepMutex<()>,
-    /// Held while waiting for `io_lock`, see `lock`.
-    turn: SleepMutex<()>,
     /// The device reports bogus CSW residues (see `scsi_cmd`): they are ignored.
     ignore_residue: AtomicBool,
-    /// From MODE SENSE at attach: WRITE(10) honours the FUA bit (DPOFUA)...
+    /// From MODE SENSE at attach: WRITE(10)/WRITE(16) honours the FUA bit (DPOFUA)...
     dpofua: bool,
     /// ...and the caching page's WCE bit (None without a whole caching page).
     write_cache: Option<bool>,
@@ -59,26 +58,29 @@ struct UsbMsc {
 }
 
 impl UsbMsc {
-    /// Take `io_lock` in turn. A `SleepMutex` goes to whoever tries first, and a task that releases it
-    /// and wants it again is always faster than one that has to wake up, so a long read would keep
-    /// everybody else out. Here that task finds `turn` held by the one that waits.
-    fn lock(&self) -> SleepMutexGuard<'_, ()> {
-        let _turn = self.turn.lock();
-        self.io_lock.lock()
+    /// After a failed transfer: bring the endpoint back into use, unless the device is gone. When that fails,
+    /// run Bulk-Only reset recovery and return an error.
+    fn recover(&self, dci: u8, cc: u8) -> Result<(), Fail> {
+        if self.gone.load(Ordering::Acquire) { return Err(Fail::Gone) }
+        // (0xfe, 0xff: no answer, so nothing halted)
+        if cc < 0xfe && !self.xhci.clear_halt(self.slot, dci, cc) {
+            self.reset_recovery(cc)?;
+            return Err(Fail::Io);
+        }
+        Ok(())
     }
 
-    /// Clear a halted bulk endpoint on both sides (Bulk-Only Transport §6.7.2): Reset Endpoint
-    /// and Set TR Dequeue Pointer on the controller, then CLEAR_FEATURE(ENDPOINT_HALT) to the
-    /// device, which answers STALL on that endpoint until it gets one. Both ends then start
-    /// again from data toggle 0. False when the controller's endpoint was not halted, as after a
-    /// timeout: nothing is sent then. A device that refuses the request is not an error here:
-    /// if its endpoint is still halted, the next transfer on it fails.
-    fn clear_halt(&self, dci: u8) -> bool {
-        if !self.xhci.reset_endpoint(self.slot, dci) { return false }
-        let ep_addr = (dci >> 1) | if dci & 1 != 0 { 0x80 } else { 0 };
-        let setup = [0x02, 0x01, 0, 0, ep_addr, 0, 0, 0];
-        let _ = self.xhci.control_xfer(self.slot, setup, false, &mut []);
-        true
+    /// Bulk-Only reset recovery (USB Mass Storage Bulk-Only Transport 1.0, 5.3.4), for a device that may be
+    /// out of step with the commands: the class reset, then the halt cleared on both bulk endpoints, on the
+    /// device and on the controller.
+    fn reset_recovery(&self, cc: u8) -> Result<(), Fail> {
+        if self.gone.load(Ordering::Acquire) { return Err(Fail::Gone) }
+        let reset = self.xhci.control_xfer(self.slot, [0x21, 0xff, 0, 0, self.iface, 0, 0, 0], false, &mut []);
+        let bulk_in = self.xhci.clear_halt(self.slot, self.in_dci, cc);
+        let bulk_out = self.xhci.clear_halt(self.slot, self.out_dci, cc);
+        crate::println!("usb-msc: slot {}: reset recovery after error {}: {}", self.slot, cc,
+            if reset.is_ok() && bulk_in && bulk_out { "done" } else { "failed" });
+        if reset.is_ok() && bulk_in && bulk_out { Ok(()) } else { Err(Fail::Io) }
     }
 
     /// One Bulk-Only command: CBW, data phase (if any), CSW. Success needs good status and
@@ -87,7 +89,7 @@ impl UsbMsc {
     /// less than asked (INQUIRY, REQUEST SENSE). Returns the number of valid bytes: the
     /// transfer length less the residue, or the bytes moved where residues are ignored.
     fn scsi_cmd(&self, cdb: &[u8], data_in: bool, data: &mut [u8], exact: bool) -> KResult<usize> {
-        let _g = self.lock();
+        let _g = self.io_lock.lock();
         self.scsi_cmd_locked(cdb, data_in, data, exact).map_err(|f| match f {
             Fail::Gone => ENODEV,
             Fail::Check | Fail::Io => EIO,
@@ -110,8 +112,17 @@ impl UsbMsc {
         cbw[14] = cdb.len().min(16) as u8;
         cbw[15..15 + cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
 
-        if self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw, XFER_TIMEOUT_MS) != Ok(cbw.len()) {
-            return Err(Fail::Io);
+        match self.xhci.bulk_xfer(self.slot, self.out_dci, false, &mut cbw, XFER_TIMEOUT_MS) {
+            Ok(n) if n == cbw.len() => {}
+            Ok(_) => {
+                self.reset_recovery(0)?;
+                return Err(Fail::Io);
+            }
+            Err(cc) => {
+                // A command block refused: the device is out of step.
+                if cc < 0xfe { self.reset_recovery(cc)?; }
+                return Err(Fail::Io);
+            }
         }
         let mut got = 0usize;
         let mut data_ok = true;
@@ -119,11 +130,11 @@ impl UsbMsc {
             let dci = if data_in { self.in_dci } else { self.out_dci };
             match self.xhci.bulk_xfer(self.slot, dci, data_in, data, XFER_TIMEOUT_MS) {
                 Ok(n) => got = n,
-                Err(_) => {
+                Err(cc) => {
                     // Clear the halt, then still read the CSW: the device sends it before it
                     // takes another command. The command has failed whatever its status says.
                     data_ok = false;
-                    self.clear_halt(dci);
+                    self.recover(dci, cc)?;
                 }
             }
         }
@@ -131,19 +142,28 @@ impl UsbMsc {
         let csw_ms = if cdb[0] == 0x35 { FLUSH_TIMEOUT_MS } else { XFER_TIMEOUT_MS };
         let csw_len = match self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw, csw_ms) {
             Ok(n) => n,
-            // A STALL in place of the CSW (a device may halt Bulk-In after a short data phase):
-            // clear it and read the CSW once more.
-            Err(_) if self.clear_halt(self.in_dci) => {
-                self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw, csw_ms).map_err(|_| Fail::Io)?
+            // A STALL or transfer error in place of the CSW: clear it and read the CSW once more.
+            Err(cc) => {
+                self.recover(self.in_dci, cc)?;
+                csw = [0; 13];
+                match self.xhci.bulk_xfer(self.slot, self.in_dci, true, &mut csw, csw_ms) {
+                    Ok(n) => n,
+                    Err(cc) => {
+                        if cc < 0xfe { self.reset_recovery(cc)?; }
+                        return Err(Fail::Io);
+                    }
+                }
             }
-            Err(_) => return Err(Fail::Io),
         };
         let sig = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
         let rtag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
         let mut residue = u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]) as usize;
         let status = csw[12];
         let len = data.len();
-        if csw_len != csw.len() || sig != CSW_SIG || rtag != tag {
+        // A status block that is not one (not 13 bytes, or not its signature or tag), or a phase error: the device
+        // is out of step.
+        if csw_len != csw.len() || sig != CSW_SIG || rtag != tag || status > 1 {
+            self.reset_recovery(0)?;
             return Err(Fail::Io);
         }
         // A device that sends all of INQUIRY or READ CAPACITY(10) with good status and still
@@ -159,11 +179,7 @@ impl UsbMsc {
         if residue > len {
             return Err(Fail::Io);
         }
-        match status {
-            0 => {}
-            1 => return Err(Fail::Check),
-            _ => return Err(Fail::Io),
-        }
+        if status == 1 { return Err(Fail::Check) }
         // Good status: the device must have moved at least the bytes it reports as valid.
         if !data_ok || got < len - residue || (exact && residue != 0) {
             return Err(Fail::Io);
@@ -310,7 +326,7 @@ impl BlockDevice for UsbMsc {
         if self.write_cache == Some(false) || self.no_sync_cache.load(Ordering::Relaxed) { return Ok(()) }
         // The command and its REQUEST SENSE under one hold of io_lock: no other command can
         // replace the sense data in between.
-        let g = self.lock();
+        let g = self.io_lock.lock();
         let r = self.scsi_cmd_locked(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], true);
         let sense = if r == Err(Fail::Check) { self.request_sense_locked() } else { None };
         drop(g);
@@ -346,7 +362,7 @@ pub fn disconnect(xhci: &Arc<Xhci>, slot: u8) {
     for m in removed {
         m.gone.store(true, Ordering::Release);
         // Wait for any command in flight to finish before disabling the slot.
-        drop(m.lock());
+        drop(m.io_lock.lock());
         crate::println!("usb-msc: {} on slot {} unplugged", m.name, slot);
         blk::unregister(&(m as Arc<dyn BlockDevice>));
     }
@@ -355,6 +371,7 @@ pub fn disconnect(xhci: &Arc<Xhci>, slot: u8) {
 pub fn attach(
     xhci: &Arc<Xhci>,
     slot: u8,
+    iface: u8,
     speed: u8,
     product_name: String,
     ep_in: u8,
@@ -376,6 +393,7 @@ pub fn attach(
     let tmp = UsbMsc {
         xhci: xhci.clone(),
         slot,
+        iface,
         gone: AtomicBool::new(false),
         in_dci,
         out_dci,
@@ -384,7 +402,6 @@ pub fn attach(
         num_blocks: 0,
         tag: AtomicU32::new(0),
         io_lock: SleepMutex::new(()),
-        turn: SleepMutex::new(()),
         ignore_residue: AtomicBool::new(false),
         dpofua: false,
         write_cache: None,
@@ -449,6 +466,7 @@ pub fn attach(
     let msc = Arc::new(UsbMsc {
         xhci: xhci.clone(),
         slot,
+        iface,
         gone: AtomicBool::new(false),
         in_dci,
         out_dci,
@@ -457,7 +475,6 @@ pub fn attach(
         num_blocks,
         tag: AtomicU32::new(tmp.tag.load(Ordering::Relaxed)),
         io_lock: SleepMutex::new(()),
-        turn: SleepMutex::new(()),
         ignore_residue: AtomicBool::new(tmp.ignore_residue.load(Ordering::Relaxed)),
         dpofua,
         write_cache,

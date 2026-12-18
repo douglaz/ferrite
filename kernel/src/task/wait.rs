@@ -33,7 +33,9 @@ impl WaitQueue {
         let ptr = Arc::as_ptr(ep);
         w.retain(|(e, f)| e.strong_count() > 0 && !(e.as_ptr() == ptr && *f == fd));
         w.push((Arc::downgrade(ep), fd));
-        self.has_watchers.store(true, Ordering::Release);
+        // SeqCst, as the fence in `add`: the caller looks at the item's state next, and a waker that changes it
+        // meanwhile must see this flag.
+        self.has_watchers.store(true, Ordering::SeqCst);
     }
     pub fn remove_epoll(&self, ep: &crate::syscall::poll::Epoll, fd: i32) {
         if !self.has_watchers.load(Ordering::Acquire) { return }
@@ -100,7 +102,8 @@ impl WaitQueue {
     }
     #[inline]
     pub fn wake_all(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        // SeqCst: the caller's change to the condition is visible before `waiters` and `has_watchers` are read.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.notify_watchers();
         if self.waiters.load(Ordering::Acquire) == 0 { return }
         let mut q = self.q.lock();
@@ -125,7 +128,7 @@ impl WaitQueue {
     }
     #[inline]
     pub fn wake_one(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::SeqCst); // (as in `wake_all`)
         self.notify_watchers();
         if self.waiters.load(Ordering::Acquire) == 0 { return }
         let mut q = self.q.lock();

@@ -430,23 +430,40 @@ impl TmpDir {
             let Some(mut next) = e.get(comp) else { return Err(ENOENT) };
             if let Some(mroot) = unsafe { super::mounted_on_ref(next) } {
                 next = mroot;
+                // One mount is stepped over here, and only onto a directory of a tmpfs. A root of any other kind
+                // (a file of a bind mount, another filesystem's root) and a mount with another one on top of it
+                // are left to the caller's slow path, which follows the whole stack of mounts.
+                if next.as_any().downcast_ref::<TmpDir>().is_none() || unsafe { super::mounted_on_ref(next) }.is_some() { return Ok(None) }
             }
+            let sub = next.as_any().downcast_ref::<TmpDir>();
+            // Another filesystem's inode (a file of its own linked into this directory, a node the kernel put
+            // here) may wait for a disk, which nothing under this lock may do: it is asked nothing here, not
+            // even its kind, and the caller's slow path takes over.
+            if sub.is_none() && !no_wait(next) { return Ok(None) }
             let at_end = end == rest.len();
             if at_end {
                 if follow && next.kind() == S_IFLNK { return Ok(None) }
                 return Ok(Some(f(next)));
             }
-            if let Some(sub) = next.as_any().downcast_ref::<TmpDir>() {
+            if let Some(sub) = sub {
                 dir = sub;
                 rest = &rest[end + 1..];
                 depth -= 1;
-            } else if !next.is_dir() {
-                return if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) };
             } else {
-                return Ok(None);
+                return if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) };
             }
         }
     }
+}
+
+/// Whether `i` is one of the kinds of inode a tmpfs makes itself (`create`, `symlink`). Their `stat` and `kind`
+/// read memory under spinning locks and never wait, so they may be called under `VFS_BRLOCK`. A directory can
+/// hold other inodes too (`insert`, `link`), of which that is not known.
+fn no_wait(i: &Arc<dyn Inode>) -> bool {
+    use core::any::TypeId;
+    let t = i.as_any().type_id();
+    t == TypeId::of::<TmpFile>() || t == TypeId::of::<TmpDir>() || t == TypeId::of::<Symlink>()
+        || t == TypeId::of::<DevNode>() || t == TypeId::of::<super::pipe::Fifo>()
 }
 
 impl Inode for TmpDir {
@@ -643,15 +660,16 @@ impl Inode for TmpDir {
             }
             _ => {}
         }
-        let _vfs = super::VFS_BRLOCK.read();
-        let e = unsafe { self.entries_ref() };
-        match e.by_cookie.range(pos..).next() {
-            Some((&cookie, (name, i))) => {
-                let st = i.stat();
-                Ok(Some((DirEntry { ino: st.ino, typ: dt_of(st.mode), name: name.clone() }, cookie + 1)))
+        // The entry's inode may be another filesystem's, whose `stat` may wait: asked once the lock is let go.
+        let (cookie, name, i) = {
+            let _vfs = super::VFS_BRLOCK.read();
+            match unsafe { self.entries_ref() }.by_cookie.range(pos..).next() {
+                Some((&cookie, (name, i))) => (cookie, name.clone(), i.clone()),
+                None => return Ok(None),
             }
-            None => Ok(None),
-        }
+        };
+        let st = i.stat();
+        Ok(Some((DirEntry { ino: st.ino, typ: dt_of(st.mode), name }, cookie + 1)))
     }
     fn readdir_batch(&self, mut pos: u64, is64: bool, dst: &mut [u8]) -> Option<KResult<(usize, u64)>> {
         if self.unlinked.load(Ordering::Relaxed) { return Some(Ok((0, pos))) }
@@ -691,23 +709,39 @@ impl Inode for TmpDir {
             }
             pos = 2;
         }
-        let _vfs = super::VFS_BRLOCK.read();
-        let e = unsafe { self.entries_ref() };
-        for (&cookie, (name, i)) in e.by_cookie.range(pos..) {
-            let (ino, typ) = if let Some(tf) = i.as_any().downcast_ref::<TmpFile>() {
-                (tf.ino, DT_REG)
-            } else if let Some(td) = i.as_any().downcast_ref::<TmpDir>() {
-                (td.ino, DT_DIR)
-            } else {
-                let st = i.stat();
-                (st.ino, dt_of(st.mode))
+        loop {
+            // Entries are filled in under the lock up to one whose inode may wait in `stat` (`no_wait`). That one
+            // is asked with the lock let go, and the walk goes on from the cookie after it.
+            let other = {
+                let _vfs = super::VFS_BRLOCK.read();
+                let e = unsafe { self.entries_ref() };
+                let mut other = None;
+                for (&cookie, (name, i)) in e.by_cookie.range(pos..) {
+                    let (ino, typ) = if let Some(tf) = i.as_any().downcast_ref::<TmpFile>() {
+                        (tf.ino, DT_REG)
+                    } else if let Some(td) = i.as_any().downcast_ref::<TmpDir>() {
+                        (td.ino, DT_DIR)
+                    } else if no_wait(i) {
+                        let st = i.stat();
+                        (st.ino, dt_of(st.mode))
+                    } else {
+                        other = Some((cookie, name.clone(), i.clone()));
+                        break;
+                    };
+                    if emit(dst, &mut off, ino, cookie + 1, typ, name).is_none() {
+                        return Some(if off == 0 { Err(EINVAL) } else { Ok((off, pos)) });
+                    }
+                    pos = cookie + 1;
+                }
+                other
             };
-            if emit(dst, &mut off, ino, cookie + 1, typ, name).is_none() {
+            let Some((cookie, name, i)) = other else { return Some(Ok((off, pos))) };
+            let st = i.stat();
+            if emit(dst, &mut off, st.ino, cookie + 1, dt_of(st.mode), &name).is_none() {
                 return Some(if off == 0 { Err(EINVAL) } else { Ok((off, pos)) });
             }
             pos = cookie + 1;
         }
-        Some(Ok((off, pos)))
     }
     fn parent(&self) -> Option<Arc<dyn Inode>> { self.parent.lock().upgrade() }
     meta_ops!();

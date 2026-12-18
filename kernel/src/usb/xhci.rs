@@ -1,10 +1,10 @@
 //! xHCI 1.1 USB Host Controller driver (PCI class 0x0c0330).
 //! Supports QEMU `qemu-xhci` (1b36:000d) and bare-metal Intel Z690 xHCI (8086:7ae0).
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use crate::arch::cpu;
 use crate::mm::{frame, p2v};
 use crate::pci::Dev;
 use crate::sync::SpinLock;
@@ -34,7 +34,8 @@ pub const CC_SUCCESS: u8 = 1;
 pub const CC_USB_TX_ERR: u8 = 4;
 pub const CC_STALL: u8 = 6;
 pub const CC_SHORT_PKT: u8 = 13;
-const CC_CTX_STATE_ERR: u8 = 19;
+/// The command does not fit the endpoint's state: for Reset Endpoint, an endpoint that is not halted.
+pub const CC_CONTEXT_STATE: u8 = 19;
 pub const CC_MISSED_SERVICE: u8 = 23;
 pub const CC_RING_UNDERRUN: u8 = 25;
 pub const CC_RING_OVERRUN: u8 = 26;
@@ -152,6 +153,9 @@ struct IntrEndpoint {
     dma_pa: u64,
     dma_va: *mut u8,
     cb: IntrCallback,
+    owner: Weak<Xhci>,
+    /// Transfers that failed since the last good one (`recover_intr`).
+    fails: u8,
 }
 unsafe impl Send for IntrEndpoint {}
 
@@ -209,39 +213,29 @@ struct XhciInner {
     sync_res: XferResult,
     intr_eps: Vec<IntrEndpoint>,
     async_eps: Vec<AsyncEndpoint>,
+    /// By slot: how many devices have left it. A fault carries the count of its time, so that it is never
+    /// taken for one of the slot's next device.
+    slot_gen: Vec<u64>,
 }
 unsafe impl Send for XhciInner {}
 
-/// Sleeping mutex for serializing USB commands/control transfers WITHOUT
-/// disabling CPU interrupts during 50-500 ms USB hardware waits.
-struct UsbMutex {
-    held: SpinLock<bool>,
-    wq: WaitQueue,
+/// An interrupt endpoint that stopped on an error, for `recover_faults`.
+struct IntrFault {
+    xhci: Weak<Xhci>,
+    slot: u8,
+    dci: u8,
+    cc: u8,
+    slot_gen: u64,
 }
-struct UsbMutexGuard<'a>(&'a UsbMutex);
-impl UsbMutex {
-    const fn new() -> Self { Self { held: SpinLock::new(false), wq: WaitQueue::new() } }
-    fn lock(&self) -> UsbMutexGuard<'_> {
-        loop {
-            {
-                let mut h = self.held.lock();
-                if !*h { *h = true; return UsbMutexGuard(self); }
-            }
-            if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
-                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
-                    let mut h = self.held.lock();
-                    if !*h { *h = true; Some(()) } else { None }
-                });
-                return UsbMutexGuard(self);
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-impl Drop for UsbMutexGuard<'_> {
-    fn drop(&mut self) {
-        *self.0.held.lock() = false;
-        self.0.wq.wake_one();
+static INTR_FAULTS: SpinLock<VecDeque<IntrFault>> = SpinLock::new(VecDeque::new());
+static INTR_FAULT_WQ: WaitQueue = WaitQueue::new();
+
+/// Start interrupt endpoints again after an error, forever. Runs on a kernel thread of its own: the waits
+/// between tries must not hold up the port changes that say a device is gone.
+pub fn recover_faults() -> ! {
+    loop {
+        let f = crate::task::wait::wait_uninterruptible(&[&INTR_FAULT_WQ], || INTR_FAULTS.lock().pop_front());
+        if let Some(xhci) = f.xhci.upgrade() { xhci.recover_intr(&f) }
     }
 }
 
@@ -252,7 +246,9 @@ pub struct Xhci {
     pub max_ports: u8,
     pub started_ns: AtomicU64,
     inner: SpinLock<XhciInner>,
-    cmd_lock: UsbMutex,
+    /// One command or transfer at a time; its holder sleeps while the hardware works. In order of asking, so
+    /// that a busy disk does not keep everyone else out.
+    cmd_lock: crate::sync::SleepMutex<()>,
     pending_ports: SpinLock<Vec<u8>>,
     wq: WaitQueue,
     irq_count: AtomicU64,
@@ -362,9 +358,17 @@ impl XhciInner {
                                 let slice = unsafe { core::slice::from_raw_parts(dma_va, got) };
                                 callbacks.push((cb, slot, dci, slice.to_vec()));
                             }
+                            self.intr_eps[idx].fails = 0;
                             // Re-arm immediately for continuous HID/hub reports only when the
                             // transfer succeeded (avoid IRQ storms on halted/errored endpoints).
                             self.arm_intr_trb(slot, dci, dma_pa, max_pkt);
+                        } else if !matches!(cc, 26..=28) {
+                            // Any error halts the endpoint (26 to 28 are stops on request).
+                            let slot_gen = self.slot_gen[slot as usize];
+                            let e = &mut self.intr_eps[idx];
+                            e.fails = e.fails.saturating_add(1);
+                            INTR_FAULTS.lock().push_back(IntrFault { xhci: e.owner.clone(), slot, dci, cc, slot_gen });
+                            INTR_FAULT_WQ.wake_all();
                         }
                     } else if let Some(ae) = self.async_eps.iter().find(|e| e.slot == slot && e.dci == dci) {
                         async_cbs.push((ae.cb, slot, dci, trb.param, cc, residual));
@@ -445,7 +449,7 @@ impl Xhci {
 
     fn wait_cmd(&self, timeout_ms: u64) -> Option<(u8, u8)> {
         let deadline = time::now() + timeout_ms * 1_000_000;
-        let can_sleep = cpu::irqs_enabled() && self.use_irqs.load(Ordering::Acquire);
+        let can_sleep = crate::sync::can_sleep() && self.use_irqs.load(Ordering::Acquire);
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
@@ -475,7 +479,7 @@ impl Xhci {
     /// Wait for the transfer in `sync_wait`: (completion code, residual, index of the TRB in `sync_td`).
     fn wait_sync_xfer(&self, timeout_ms: u64) -> Option<(u8, u32, usize)> {
         let deadline = time::now() + timeout_ms * 1_000_000;
-        let can_sleep = cpu::irqs_enabled() && self.use_irqs.load(Ordering::Acquire);
+        let can_sleep = crate::sync::can_sleep() && self.use_irqs.load(Ordering::Acquire);
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
@@ -621,6 +625,7 @@ impl Xhci {
                 }
             }
             g.async_eps.retain(|e| e.slot != slot);
+            g.slot_gen[slot as usize] += 1;
             g.post_cmd(0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
         }
         let _ = self.wait_cmd(500);
@@ -762,7 +767,7 @@ impl Xhci {
 
     pub fn sleep_ms(&self, ms: u64) {
         if ms == 0 { return; }
-        if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
+        if crate::sync::can_sleep() {
             let deadline = time::now().saturating_add(ms.saturating_mul(1_000_000));
             let wq = WaitQueue::new();
             let _ = crate::task::wait::wait_uninterruptible_until(&[&wq], deadline, || -> Option<()> { None });
@@ -795,6 +800,11 @@ impl Xhci {
 
     pub fn control_xfer(&self, slot: u8, setup: [u8; 8], data_in: bool, data: &mut [u8]) -> Result<usize, u8> {
         let _cl = self.cmd_lock.lock();
+        self.control_xfer_locked(slot, setup, data_in, data)
+    }
+
+    /// `control_xfer` for a caller that already holds `self.cmd_lock`.
+    fn control_xfer_locked(&self, slot: u8, setup: [u8; 8], data_in: bool, data: &mut [u8]) -> Result<usize, u8> {
         let len = data.len();
         if len > 4096 { return Err(0xff) }
         let dma_pfn = if len > 0 { Some(frame::alloc_zeroed().ok_or(0xffu8)?) } else { None };
@@ -844,8 +854,8 @@ impl Xhci {
                 // xHCI 1.2 §4.10.2.1: a STALL (6) or Transaction Error (4) transitions
                 // even EP0 (DCI 1) into Halted state. Reset EP0 + advance TR Dequeue so
                 // subsequent control transfers on this device never wedge.
-                if cc == CC_STALL || cc == CC_USB_TX_ERR {
-                    self.reset_ep_locked_cmd(slot, 1);
+                if (cc == CC_STALL || cc == CC_USB_TX_ERR) && !self.reset_ep_locked_cmd(slot, 1) {
+                    crate::println!("xhci: slot {}: control endpoint not reset after error {}", slot, cc);
                 }
                 Err(cc)
             }
@@ -859,7 +869,19 @@ impl Xhci {
     /// Internal Reset Endpoint + Set TR Dequeue helper when caller already holds `self.cmd_lock`.
     fn reset_ep_locked_cmd(&self, slot: u8, dci: u8) -> bool {
         self.inner.lock().post_cmd(0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-        if !matches!(self.wait_cmd(250), Some((CC_SUCCESS, _))) { return false }
+        match self.wait_cmd(250) {
+            Some((CC_SUCCESS, _)) => {}
+            // Not halted: an endpoint that did not fail itself (the other half of a Bulk-Only pair), or one reset
+            // before whose device half failed. Stopped, it can be moved past whatever is left on its ring.
+            Some((CC_CONTEXT_STATE, _)) => {
+                self.inner.lock().post_cmd(0, (TRB_STOP_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+                if !matches!(self.wait_cmd(250), Some((CC_SUCCESS | CC_CONTEXT_STATE, _))) { return false }
+                // Stopping keeps the controller's data toggle or sequence number, and Set TR Dequeue Pointer
+                // below would too. The control endpoint needs neither put back: every SETUP starts it again.
+                if dci >= 2 { return self.restart_ep_locked_cmd(slot, dci) }
+            }
+            _ => return false,
+        }
         self.skip_ring(slot, dci)
     }
 
@@ -892,7 +914,7 @@ impl Xhci {
             Some(CC_SUCCESS) => true,
             // It was not running. An error right after the timeout may have halted it, and then
             // Reset Endpoint stops it; an endpoint stopped already refuses that and stays stopped.
-            Some(CC_CTX_STATE_ERR) => self.ep_cmd(TRB_RESET_EP, 0, slot, dci).is_some(),
+            Some(CC_CONTEXT_STATE) => self.ep_cmd(TRB_RESET_EP, 0, slot, dci).is_some(),
             _ => false,
         };
         let idle = stopped && self.skip_ring(slot, dci);
@@ -906,6 +928,42 @@ impl Xhci {
             slot, dci, if idle { "cancelled" } else { "not cancelled; endpoint given up" }
         );
         idle
+    }
+
+    /// Put a stopped endpoint that is not halted back to its start on the controller, when the caller already
+    /// holds `self.cmd_lock`: its data toggle (USB 2) or sequence number (USB 3) to zero, and its ring past
+    /// whatever is left on it. Reset Endpoint takes only a halted endpoint; for any other, xHCI 1.2 §4.6.8 names
+    /// Configure Endpoint with the endpoint both dropped and added (§4.6.6). The endpoint keeps the parameters
+    /// the controller holds for it, and its ring.
+    fn restart_ep_locked_cmd(&self, slot: u8, dci: u8) -> bool {
+        {
+            let mut g = self.inner.lock();
+            let csz = g.ctx_size;
+            let Some(Some(st)) = g.slots.get(slot as usize) else { return false };
+            let Some(ring) = st.rings[dci as usize].as_ref() else { return false };
+            let deq = (ring.pa + (ring.enq as u64) * 16) | (ring.cycle as u64);
+            let in_pa = st.in_ctx_pa;
+            unsafe {
+                core::ptr::write_bytes(st.in_ctx_va, 0, 4096);
+                let icc = st.in_ctx_va as *mut u32;
+                icc.add(0).write_volatile(1u32 << dci); // D<dci>
+                icc.add(1).write_volatile(1 | (1u32 << dci)); // A0 | A<dci>
+                // The Slot Context as the controller holds it; Context Entries covers this endpoint.
+                core::ptr::copy_nonoverlapping(st.out_ctx_va, st.in_ctx_va.add(csz), csz);
+                let sc = st.in_ctx_va.add(csz) as *mut u32;
+                let dw0 = sc.add(0).read_volatile();
+                let entries = ((dw0 >> 27) & 0x1f).max(dci as u32);
+                sc.add(0).write_volatile((dw0 & !(0x1f << 27)) | (entries << 27));
+                // The Endpoint Context likewise, with no state (bits 2:0) and the ring's free end to start from.
+                let ep = st.in_ctx_va.add((1 + dci as usize) * csz) as *mut u32;
+                core::ptr::copy_nonoverlapping(st.out_ctx_va.add(dci as usize * csz), ep as *mut u8, csz);
+                ep.add(0).write_volatile(ep.add(0).read_volatile() & !0x7);
+                ep.add(2).write_volatile(deq as u32);
+                ep.add(3).write_volatile((deq >> 32) as u32);
+            }
+            g.post_cmd(in_pa, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
+        }
+        matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
     }
 
     /// Configure (or reconfigure) a non-EP0 endpoint (`dci` = ep_num*2 + dir_in) and allocate its transfer ring.
@@ -997,7 +1055,7 @@ impl Xhci {
         if dci < 2 || dci >= 32 { return false }
         let _cl = self.cmd_lock.lock();
         self.inner.lock().post_cmd(0, (TRB_STOP_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-        matches!(self.wait_cmd(250), Some((CC_SUCCESS | 19, _))) // 19 = Context State Error (already stopped)
+        matches!(self.wait_cmd(250), Some((CC_SUCCESS | CC_CONTEXT_STATE, _))) // (already stopped)
     }
 
     /// Register an interrupt-driven completion callback for an async endpoint (USB Audio / UVC Isoch).
@@ -1056,22 +1114,74 @@ impl Xhci {
     }
 
     /// Arm a continuous auto-rearming Interrupt IN endpoint (used by USB HID kbd/mouse).
-    pub fn start_intr_in(&self, slot: u8, dci: u8, max_pkt: u16, cb: IntrCallback) -> bool {
+    pub fn start_intr_in(self: &Arc<Self>, slot: u8, dci: u8, max_pkt: u16, cb: IntrCallback) -> bool {
         let Some(pfn) = frame::alloc_zeroed() else { return false };
         let dma_pa = (pfn as u64) << 12;
         let dma_va = p2v(dma_pa) as *mut u8;
         let mut g = self.inner.lock();
-        g.intr_eps.push(IntrEndpoint { slot, dci, max_pkt, dma_pa, dma_va, cb });
+        g.intr_eps.push(IntrEndpoint { slot, dci, max_pkt, dma_pa, dma_va, cb, owner: Arc::downgrade(self), fails: 0 });
         g.arm_intr_trb(slot, dci, dma_pa, max_pkt);
         true
     }
 
-    /// Reset a stalled endpoint and advance its dequeue pointer so recovery works cleanly.
-    pub fn reset_endpoint(&self, slot: u8, dci: u8) -> bool {
+    /// Bring an endpoint that halted on error `cc` back into use, on the device and on the controller. False
+    /// when either side failed.
+    pub fn clear_halt(&self, slot: u8, dci: u8, cc: u8) -> bool {
         let _cl = self.cmd_lock.lock();
-        self.inner.lock().post_cmd(0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
-        if !matches!(self.wait_cmd(500), Some((CC_SUCCESS, _))) { return false }
-        self.skip_ring(slot, dci)
+        self.clear_halt_locked(slot, dci, cc)
+    }
+
+    fn clear_halt_locked(&self, slot: u8, dci: u8, cc: u8) -> bool {
+        // The reset below puts the controller's data toggle back to DATA0 (xHCI 1.2 §4.6.8). The device's must
+        // follow after any error, not only a STALL, and CLEAR_FEATURE(ENDPOINT_HALT) does that, halted or not
+        // (USB 2.0 §9.4.5). With the two apart, the next packet is taken for a repeat and dropped.
+        let ep_addr = (dci / 2) | ((dci & 1) << 7);
+        let clear = || self.control_xfer_locked(slot, [0x02, 0x01, 0, 0, ep_addr, 0, 0, 0], false, &mut []);
+        let mut cleared = clear();
+        for _ in 0..2 {
+            if cleared == Err(CC_USB_TX_ERR) { cleared = clear() }
+        }
+        if let Err(e) = cleared {
+            crate::println!("xhci: slot {} endpoint {:#04x}: CLEAR_FEATURE failed (error {}) after error {}", slot, ep_addr, e, cc);
+        }
+        let reset = self.reset_ep_locked_cmd(slot, dci);
+        if !reset {
+            crate::println!("xhci: slot {} endpoint {:#04x}: not reset after error {}", slot, ep_addr, cc);
+        }
+        cleared.is_ok() && reset
+    }
+
+    /// Start an interrupt IN endpoint again after a failed transfer, a little later each time. A failed
+    /// recovery counts as one more failure and is tried again; after `TRIES` failures in a row the endpoint
+    /// stays stopped.
+    fn recover_intr(&self, f: &IntrFault) {
+        const TRIES: u8 = 8;
+        let (slot, dci) = (f.slot, f.dci);
+        let find = || {
+            let g = self.inner.lock();
+            if g.slot_gen[slot as usize] != f.slot_gen { return None }
+            g.intr_eps.iter().find(|e| e.slot == slot && e.dci == dci).map(|e| (e.fails, e.dma_pa, e.max_pkt))
+        };
+        loop {
+            let Some((fails, dma_pa, max_pkt)) = find() else { return };
+            if fails > TRIES {
+                crate::println!("xhci: slot {} endpoint {:#04x}: {} errors in a row (last {}), given up", slot, dci / 2 | 0x80, fails, f.cc);
+                return;
+            }
+            self.sleep_ms(10 * fails as u64);
+            // While this is held the device stays in its slot (`disable_slot`).
+            let _cl = self.cmd_lock.lock();
+            if find().is_none() { return }
+            if self.clear_halt_locked(slot, dci, f.cc) {
+                self.inner.lock().arm_intr_trb(slot, dci, dma_pa, max_pkt);
+                return;
+            }
+            let mut g = self.inner.lock();
+            if g.slot_gen[slot as usize] != f.slot_gen { return }
+            let Some(e) = g.intr_eps.iter_mut().find(|e| e.slot == slot && e.dci == dci) else { return };
+            e.fails = e.fails.saturating_add(1);
+            crate::println!("xhci: slot {} endpoint {:#04x}: recovery failed, try {} of {}", slot, dci / 2 | 0x80, e.fails, TRIES);
+        }
     }
 
     /// Synchronous Bulk IN or OUT transfer using scatter-gather multi-page TRB chains
@@ -1303,8 +1413,9 @@ fn start(pci: &Arc<Dev>, bus: u8) -> Option<Arc<Xhci>> {
             sync_res: XferResult { done: false, cc: 0, residual: 0, trb: 0 },
             intr_eps: Vec::new(),
             async_eps: Vec::new(),
+            slot_gen: alloc::vec![0; 256],
         }),
-        cmd_lock: UsbMutex::new(),
+        cmd_lock: crate::sync::SleepMutex::new(()),
         pending_ports: SpinLock::new(Vec::new()),
         wq: WaitQueue::new(),
         irq_count: AtomicU64::new(0),

@@ -558,6 +558,10 @@ pub fn wake(t: &Arc<Task>) {
         return;
     }
 
+    // What the sleeper waits for was set before this call, by a plain store where a futex or a timer wakes it.
+    // Every CPU must see that store before the state is read here: if `t` were found awake first, and then
+    // looked and found nothing, it would sleep with no wakeup left to come.
+    core::sync::atomic::fence(Ordering::SeqCst);
     // SMP path: atomically verify BOTH `state` and `on_cpu` in a single CAS on
     // `sched_state` so we can NEVER enqueue a task whose `on_cpu != ON_CPU_OFF`.
     let s = loop {

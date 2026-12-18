@@ -529,7 +529,7 @@ impl Inode for ProcDir {
                 Ok(ProcFile::new_owned(0o400, uid, gid, Box::new(move || {
                     let t = proc_task(pid).ok_or(ENOENT)?;
                     let f = t.files().lock().get(fd).map_err(|_| ENOENT)?;
-                    let pos = *f.pos.lock();
+                    let pos = f.pos.get(); // never the lock: this may be read by a copy that holds it
                     let fl = f.flags() | 0o100000;
                     let ino = f.inode.stat().ino;
                     Ok(format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t0\nino:\t{}\n", pos, fl, ino).into_bytes())

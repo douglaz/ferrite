@@ -1,9 +1,10 @@
 //! IRQ-safe and plain spinlocks, with debug-build deadlock detection and
 //! IRQ-context enforcement (SMP Stage 0).
 use alloc::boxed::Box;
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::arch::cpu;
 
 const UNHELD: u32 = u32::MAX;
@@ -819,9 +820,17 @@ impl<T> Drop for LazyBrWriteGuard<'_, T> {
 /// instead of spinning with `cli`, keeping CPU 0 responsive to NVMe/NIC/timer
 /// IRQs and preventing SMP spinlock starvation. Falls back to spinning before
 /// the scheduler is up or when called with IRQs disabled (e.g. panic/shutdown).
+///
+/// Tasks get the lock in the order they asked for it: each one takes a number, whether or not the lock looks
+/// free, and waits for its turn. Without that, a task which gives the lock back and takes it again at once
+/// always beats the waiter it has just woken. A caller that cannot sleep takes no number and goes past the
+/// queue: the task whose turn it is may need this very CPU to run.
+///
+/// The held flag, the next number and the number whose turn it is share one word (`state`), so that taking the
+/// lock and seeing that nobody waits are one step: `try_lock` cannot take it from under a task whose turn has
+/// come.
 pub struct SleepMutex<T: ?Sized> {
-    locked: AtomicBool,
-    waiters: AtomicU32,
+    state: AtomicU64,
     wq: crate::task::wait::WaitQueue,
     data: UnsafeCell<T>,
 }
@@ -830,13 +839,23 @@ unsafe impl<T: ?Sized + Send> Send for SleepMutex<T> {}
 
 pub struct SleepMutexGuard<'a, T: ?Sized> {
     lock: &'a SleepMutex<T>,
+    /// Takes away the automatic `Sync`, which would ask only for `T: Send`: a shared guard is a shared `T`.
+    _not_sync: PhantomData<Cell<()>>,
 }
+unsafe impl<T: ?Sized + Sync> Sync for SleepMutexGuard<'_, T> {}
+
+/// Not the boot path nor an idle task, neither of which can ever wait for another task.
+fn is_task() -> bool { crate::arch::gdt::percpu().current != 0 && crate::task::current().tid != 0 }
+/// Whether the caller is a task that may wait for another one: one with interrupts on.
+pub fn can_sleep() -> bool { is_task() && cpu::irqs_enabled() }
+
+/// `SleepMutex::state`, in a file of its own so that the Loom checks under `tools/` run these very steps.
+pub mod sleep_state;
 
 impl<T> SleepMutex<T> {
     pub const fn new(v: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
-            waiters: AtomicU32::new(0),
+            state: AtomicU64::new(0),
             wq: crate::task::wait::WaitQueue::new(),
             data: UnsafeCell::new(v),
         }
@@ -844,39 +863,33 @@ impl<T> SleepMutex<T> {
 }
 impl<T: ?Sized> SleepMutex<T> {
     #[inline]
+    fn step(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, f)
+    }
+    #[inline]
+    fn guard(&self) -> SleepMutexGuard<'_, T> { SleepMutexGuard { lock: self, _not_sync: PhantomData } }
+    /// The lock, if it is free and nobody is waiting for it.
+    #[inline]
     pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
-        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            Some(SleepMutexGuard { lock: self })
-        } else {
-            None
-        }
+        self.step(sleep_state::try_take).ok().map(|_| self.guard())
     }
     #[inline]
     pub fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
+        sleep_state::held(self.state.load(Ordering::Acquire))
     }
     #[inline]
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
-        might_sleep("SleepMutex::lock");
-        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return SleepMutexGuard { lock: self };
-        }
-        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
-        loop {
-            if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return SleepMutexGuard { lock: self };
+        if is_task() { might_sleep("SleepMutex::lock"); }
+        if can_sleep() {
+            let mine = match self.step(|s| Some(sleep_state::take_number(s))) { Ok(s) | Err(s) => sleep_state::next(s) };
+            let my_turn = || self.step(|s| sleep_state::take_turn(s, mine)).ok().map(|_| ());
+            if my_turn().is_none() {
+                crate::task::wait::wait_uninterruptible(&[&self.wq], my_turn);
             }
-            if can_sleep {
-                self.waiters.fetch_add(1, Ordering::SeqCst);
-                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
-                    self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()
-                });
-                self.waiters.fetch_sub(1, Ordering::Release);
-                return SleepMutexGuard { lock: self };
-            } else {
-                cpu::pause();
-            }
+        } else {
+            while self.step(sleep_state::take_any).is_err() { cpu::pause() }
         }
+        self.guard()
     }
 }
 impl<T: ?Sized> Deref for SleepMutexGuard<'_, T> {
@@ -889,8 +902,9 @@ impl<T: ?Sized> DerefMut for SleepMutexGuard<'_, T> {
 impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::SeqCst);
-        if self.lock.waiters.load(Ordering::SeqCst) != 0 {
+        // The same word as the number a waiter takes: either the waiter sees the lock free, or this sees it.
+        let s = self.lock.state.fetch_and(!sleep_state::HELD, Ordering::SeqCst);
+        if sleep_state::queued(s) {
             self.lock.wq.wake_all();
         }
     }

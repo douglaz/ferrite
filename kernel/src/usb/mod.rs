@@ -261,6 +261,7 @@ pub(super) fn enumerate_device(
         ctrl.disable_slot(slot);
         return None;
     }
+    ctrl.sleep_ms(10); // SET_ADDRESS recovery (USB 2.0 §9.2.6)
 
     // Read first 8 bytes of device descriptor to check bMaxPacketSize0 (for FS devices with mps < 64)
     let mut dev_desc = [0u8; 18];
@@ -377,8 +378,8 @@ pub(super) fn enumerate_device(
         let dtype = cfg_buf[pos + 1];
         if dlen < 2 || pos + dlen > cfg_buf.len() { break }
         if dtype == 4 && dlen >= 9 {
-            if let (Some((_, 0x08, 0x06, 0x50)), Some((ei, em)), Some((eo, om))) = (cur_if, msc_in, msc_out) {
-                msc::attach(ctrl, slot, speed, display_name.clone(), ei, em, eo, om);
+            if let (Some((n, 0x08, 0x06, 0x50)), Some((ei, em)), Some((eo, om))) = (cur_if, msc_in, msc_out) {
+                msc::attach(ctrl, slot, n, speed, display_name.clone(), ei, em, eo, om);
             }
             cur_if = Some((cfg_buf[pos + 2], cfg_buf[pos + 5], cfg_buf[pos + 6], cfg_buf[pos + 7]));
             cur_hid_rlen = 0;
@@ -413,8 +414,8 @@ pub(super) fn enumerate_device(
         }
         pos += dlen;
     }
-    if let (Some((_, 0x08, 0x06, 0x50)), Some((ei, em)), Some((eo, om))) = (cur_if, msc_in, msc_out) {
-        msc::attach(ctrl, slot, speed, display_name, ei, em, eo, om);
+    if let (Some((n, 0x08, 0x06, 0x50)), Some((ei, em)), Some((eo, om))) = (cur_if, msc_in, msc_out) {
+        msc::attach(ctrl, slot, n, speed, display_name, ei, em, eo, om);
     }
     // Bind USB Audio (UAC1/UAC2) and USB Video (UVC/V4L2) class drivers dynamically
     crate::sound::usb_audio::probe_device(&dev_info);
@@ -706,4 +707,5 @@ pub fn start_async_probe() {
             }
         }
     });
+    crate::task::kthread::spawn("usb_recover", || xhci::recover_faults());
 }
