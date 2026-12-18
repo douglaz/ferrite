@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use crate::arch::cpu;
 use crate::mm::{frame, p2v};
 use crate::pci::Dev;
-use crate::sync::{Once, SpinLock};
+use crate::sync::SpinLock;
 use crate::task::wait::WaitQueue;
 use crate::time;
 
@@ -119,10 +119,31 @@ impl Ring {
     }
 }
 
-pub type IntrCallback = fn(slot: u8, ep_dci: u8, data: &[u8]);
+/// Pages the hardware is to use, given back when this is dropped: on every way out of a start that fails.
+struct DmaPages(Vec<usize>);
+impl DmaPages {
+    fn page(&mut self) -> Option<u64> {
+        let pfn = frame::alloc_zeroed()?;
+        self.0.push(pfn);
+        Some((pfn as u64) << 12)
+    }
+    fn ring(&mut self) -> Option<Ring> {
+        let r = Ring::new()?;
+        self.0.push((r.pa >> 12) as usize);
+        Some(r)
+    }
+    /// They now belong to the hardware, or to whoever frees them later.
+    fn keep(mut self) { self.0.clear() }
+}
+impl Drop for DmaPages {
+    fn drop(&mut self) { for &pfn in &self.0 { frame::put(pfn); } }
+}
+
+/// Slots are numbered per controller; `bus` (`Xhci::bus`) says whose `slot` is.
+pub type IntrCallback = fn(bus: u8, slot: u8, ep_dci: u8, data: &[u8]);
 /// Generic completion callback for async (e.g. Isochronous audio/video) endpoints:
-/// `(slot, dci, trb_pa, cc, residual)`. `trb_pa == 0` for ring underrun/overrun advisory events.
-pub type XferCallback = fn(slot: u8, ep_dci: u8, trb_pa: u64, cc: u8, residual: u32);
+/// `(bus, slot, dci, trb_pa, cc, residual)`. `trb_pa == 0` for ring underrun/overrun advisory events.
+pub type XferCallback = fn(bus: u8, slot: u8, ep_dci: u8, trb_pa: u64, cc: u8, residual: u32);
 
 struct IntrEndpoint {
     slot: u8,
@@ -226,6 +247,8 @@ impl Drop for UsbMutexGuard<'_> {
 
 pub struct Xhci {
     pub pci: Arc<Dev>,
+    /// This controller's USB bus number: from 1, in PCI order over the controllers in use.
+    pub bus: u8,
     pub max_ports: u8,
     pub started_ns: AtomicU64,
     inner: SpinLock<XhciInner>,
@@ -234,10 +257,9 @@ pub struct Xhci {
     wq: WaitQueue,
     irq_count: AtomicU64,
     use_irqs: AtomicBool,
+    /// It has no interrupt: `usb_worker` asks it for events (`poll`).
+    polled: AtomicBool,
 }
-
-static XHCI: Once<Arc<Xhci>> = Once::new();
-pub fn controller() -> Option<&'static Arc<Xhci>> { XHCI.try_get() }
 
 #[inline] fn r32(a: u64) -> u32 { unsafe { core::ptr::read_volatile(a as *const u32) } }
 #[inline] fn w32(a: u64, v: u32) { unsafe { core::ptr::write_volatile(a as *mut u32, v) } }
@@ -253,12 +275,12 @@ fn delay_us(us: u64) {
     while time::now() < end { core::hint::spin_loop(); }
 }
 
-fn xhci_irq() {
-    if let Some(ctrl) = XHCI.try_get() {
-        ctrl.irq_count.fetch_add(1, Ordering::Relaxed);
-        ctrl.use_irqs.store(true, Ordering::Release);
-        ctrl.drain_events();
-    }
+/// Each controller has an interrupt vector of its own; `ctx` is its `Xhci` (`start` keeps it alive forever).
+fn xhci_irq(_vec: u8, ctx: usize) {
+    let ctrl = unsafe { &*(ctx as *const Xhci) };
+    ctrl.irq_count.fetch_add(1, Ordering::Relaxed);
+    ctrl.use_irqs.store(true, Ordering::Release);
+    ctrl.drain_events();
 }
 
 impl XhciInner {
@@ -382,13 +404,13 @@ impl XhciInner {
 
 impl Xhci {
     fn dispatch_cbs(&self, cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u64, u8, u32)>, Vec<u8>)) {
-        for (cb, slot, dci, data) in cbs.0 { cb(slot, dci, &data); }
-        for (cb, slot, dci, trb_pa, cc, res) in cbs.1 { cb(slot, dci, trb_pa, cc, res); }
+        for (cb, slot, dci, data) in cbs.0 { cb(self.bus, slot, dci, &data); }
+        for (cb, slot, dci, trb_pa, cc, res) in cbs.1 { cb(self.bus, slot, dci, trb_pa, cc, res); }
         if !cbs.2.is_empty() {
             // Route to USB's own dedicated usb_worker (never shared kworker!).
             if crate::usb::worker_ready() {
                 for port in cbs.2 {
-                    crate::usb::enqueue_port_change(port);
+                    crate::usb::enqueue_port_change(self.bus, port);
                 }
             } else {
                 let mut pp = self.pending_ports.lock();
@@ -410,6 +432,13 @@ impl Xhci {
         };
         self.dispatch_cbs(cbs);
         self.wq.wake_all();
+    }
+
+    pub fn is_polled(&self) -> bool { self.polled.load(Ordering::Relaxed) }
+    /// Handle the events that have come in, for a controller without an interrupt.
+    pub fn poll(&self) {
+        let cbs = self.inner.lock().poll_events_locked(false);
+        self.dispatch_cbs(cbs);
     }
 
     pub fn irq_count(&self) -> u64 { self.irq_count.load(Ordering::Relaxed) }
@@ -627,11 +656,9 @@ impl Xhci {
         parent_port: u8,
     ) -> bool {
         let _cl = self.cmd_lock.lock();
-        let Some(out_pfn) = frame::alloc_zeroed() else { return false };
-        let Some(in_pfn) = frame::alloc_zeroed() else { return false };
-        let Some(ep0_ring) = Ring::new() else { return false };
-        let out_pa = (out_pfn as u64) << 12;
-        let in_pa = (in_pfn as u64) << 12;
+        let mut mem = DmaPages(Vec::new());
+        let (Some(out_pa), Some(in_pa), Some(ep0_ring)) = (mem.page(), mem.page(), mem.ring()) else { return false };
+        mem.keep(); // (the slot's from here on: `disable_slot` frees them)
         let out_va = p2v(out_pa) as *mut u8;
         let in_va = p2v(in_pa) as *mut u8;
         let ep0_pa = ep0_ring.pa;
@@ -1138,15 +1165,44 @@ impl Xhci {
     }
 }
 
-pub fn init() -> Option<Arc<Xhci>> {
-    // PCI class 0x0c0330 = USB xHCI Host Controller
-    let pci = crate::pci::devices().iter().find(|d| d.class == 0x0c0330)?.clone();
+/// Start every xHCI controller (PCI class 0x0c0330). One that cannot be used is left out, and the others go on.
+pub fn init() -> Vec<Arc<Xhci>> {
+    let mut out = Vec::new();
+    for pci in crate::pci::devices().iter().filter(|d| d.class == 0x0c0330) {
+        if let Some(ctrl) = start(pci, out.len() as u8 + 1) { out.push(ctrl); }
+    }
+    out
+}
+
+/// Stop the controller whose operational registers are at `op` and reset it (HCRST). True only when it was seen to
+/// halt, to finish the reset, and then to be halted with no device context array (DCBAAP 0): only then does it no
+/// longer use the pages it was given. A controller that does not halt is not reset, as the specification requires.
+fn reset(op: u64) -> bool {
+    let halted = || r32(op + 0x04) & 1 != 0; // USBSTS.HCH
+    w32(op, r32(op) & !1); // RUN = 0
+    let dl = time::now() + 100_000_000;
+    while !halted() && time::now() < dl { delay_us(100); }
+    if !halted() { return false }
+    w32(op, r32(op) | (1 << 1)); // HCRST
+    let dl = time::now() + 250_000_000;
+    let busy = || r32(op) & (1 << 1) != 0 || r32(op + 0x04) & (1 << 11) != 0; // HCRST, USBSTS.CNR
+    while busy() && time::now() < dl { delay_us(100); }
+    !busy() && halted() && r32(op + 0x30) == 0 && r32(op + 0x34) == 0
+}
+
+fn start(pci: &Arc<Dev>, bus: u8) -> Option<Arc<Xhci>> {
     if !pci.bars[0].mmio || pci.bars[0].addr == 0 { return None }
     // No DMA until the reset below: the firmware may have left the controller running on rings
     // of its own, in memory that is the kernel's now.
     if !pci.enable_decode() { return None }
     let map_len = pci.bars[0].size.clamp(0x1000, 0x20000);
     let cap = pci.map_bar(0, 0, map_len);
+    // A BAR smaller than a page is mapped with what follows it, which is not the controller's.
+    let bar_len = pci.bars[0].size.min(map_len);
+    if bar_len < 0x20 {
+        crate::println!("xhci: {} not used: its BAR has {:#x} bytes", pci.name(), bar_len);
+        return None;
+    }
     let cap_len = (r32(cap) & 0xff) as u64;
     let hci_ver = (r32(cap) >> 16) as u16;
     let hcs1 = r32(cap + 0x04);
@@ -1159,6 +1215,12 @@ pub fn init() -> Option<Arc<Xhci>> {
     let max_ports = ((hcs1 >> 24) & 0xff) as u8;
     let max_scratch = (((hcs2 >> 21) & 0x1f) << 5) | ((hcs2 >> 27) & 0x1f);
     let ctx_size = if hcc1 & (1 << 2) != 0 { 64 } else { 32 };
+    // Every register used below must lie inside the BAR, and inside the part of it that is mapped.
+    let end = (cap_len + 0x400 + 0x10 * max_ports as u64).max(rtsoff + 0x40).max(dboff + 4 * (max_slots as u64 + 1));
+    if end > bar_len {
+        crate::println!("xhci: {} not used: its registers reach {:#x}, past {:#x} bytes of its BAR", pci.name(), end, bar_len);
+        return None;
+    }
     let op = cap + cap_len;
     let rt = cap + rtsoff;
     let db = cap + dboff;
@@ -1166,7 +1228,7 @@ pub fn init() -> Option<Arc<Xhci>> {
     // BIOS-to-OS handoff via xECP USBLEGSUP (ID=1), required on bare-metal Z690
     let mut xecp = ((hcc1 >> 16) as u64) * 4;
     let mut guard = 0;
-    while xecp != 0 && xecp < map_len && guard < 32 {
+    while xecp != 0 && xecp < bar_len && guard < 32 {
         let v = r32(cap + xecp);
         if (v & 0xff) == 1 {
             if v & (1 << 16) != 0 {
@@ -1182,19 +1244,7 @@ pub fn init() -> Option<Arc<Xhci>> {
         guard += 1;
     }
 
-    // Stop and reset controller (HCRST)
-    let cmd = r32(op);
-    if cmd & 1 != 0 {
-        w32(op, cmd & !1);
-        let dl = time::now() + 100_000_000;
-        while r32(op + 0x04) & 1 == 0 && time::now() < dl { delay_us(100); }
-    }
-    w32(op, r32(op) | (1 << 1)); // HCRST
-    let dl = time::now() + 250_000_000;
-    while (r32(op) & (1 << 1) != 0 || r32(op + 0x04) & (1 << 11) != 0) && time::now() < dl {
-        delay_us(100);
-    }
-    if r32(op) & (1 << 1) != 0 || r32(op + 0x04) & (1 << 11) != 0 {
+    if !reset(op) {
         crate::println!("xhci: reset timeout on {}", pci.name());
         return None;
     }
@@ -1202,33 +1252,32 @@ pub fn init() -> Option<Arc<Xhci>> {
     // ERSTBA makes the controller read the event ring segment table.
     if !pci.enable() { return None }
 
-    // Configure MaxSlotsEn, DCBAA (+ scratchpads), Command Ring, Event Ring
-    w32(op + 0x38, max_slots as u32);
-    let dcbaa_pfn = frame::alloc_zeroed()?;
-    let dcbaa_pa = (dcbaa_pfn as u64) << 12;
-    let dcbaa_va = p2v(dcbaa_pa) as *mut u64;
-    if max_scratch > 0 {
-        let sp_arr_pfn = frame::alloc_zeroed()?;
-        let sp_arr_pa = (sp_arr_pfn as u64) << 12;
-        let sp_arr_va = p2v(sp_arr_pa) as *mut u64;
-        for i in 0..(max_scratch as usize).min(512) {
-            let p = frame::alloc_zeroed()?;
-            unsafe { sp_arr_va.add(i).write_volatile((p as u64) << 12); }
+    // DCBAA (+ scratchpads), Command Ring, Event Ring and its segment table, all before the controller is told of any
+    let mut mem = DmaPages(Vec::new());
+    let alloc = (|| {
+        let dcbaa_pa = mem.page()?;
+        if max_scratch > 0 {
+            let sp_arr_pa = mem.page()?;
+            for i in 0..(max_scratch as usize).min(512) {
+                let p = mem.page()?;
+                unsafe { (p2v(sp_arr_pa) as *mut u64).add(i).write_volatile(p); }
+            }
+            unsafe { (p2v(dcbaa_pa) as *mut u64).write_volatile(sp_arr_pa); }
         }
-        unsafe { dcbaa_va.write_volatile(sp_arr_pa); }
-    }
-    w64(op + 0x30, dcbaa_pa);
-
-    let cmd_ring = Ring::new()?;
-    w64(op + 0x18, cmd_ring.pa | 1); // CRCR with RCS=1
-
-    let ev_pfn = frame::alloc_zeroed()?;
-    let ev_pa = (ev_pfn as u64) << 12;
+        Some((dcbaa_pa, mem.ring()?, mem.page()?, mem.page()?))
+    })();
+    let Some((dcbaa_pa, cmd_ring, ev_pa, erst_pa)) = alloc else {
+        crate::println!("xhci: {} not used: out of memory", pci.name());
+        return None;
+    };
+    let dcbaa_va = p2v(dcbaa_pa) as *mut u64;
     let ev_va = p2v(ev_pa) as *const Trb;
-    let erst_pfn = frame::alloc_zeroed()?;
-    let erst_pa = (erst_pfn as u64) << 12;
     let erst_va = p2v(erst_pa) as *mut ErstEntry;
     unsafe { erst_va.write_volatile(ErstEntry { base: ev_pa, size: 256, rsvd: 0 }); }
+
+    w32(op + 0x38, max_slots as u32); // MaxSlotsEn
+    w64(op + 0x30, dcbaa_pa);
+    w64(op + 0x18, cmd_ring.pa | 1); // CRCR with RCS=1
 
     // Program Interrupter 0 (rt + 0x20)
     w32(rt + 0x20 + 0x08, 1);              // ERSTSZ = 1
@@ -1237,25 +1286,9 @@ pub fn init() -> Option<Arc<Xhci>> {
     w32(rt + 0x20 + 0x04, 0x0000_0040);    // IMOD (~16 us)
     w32(rt + 0x20, 0x3);                   // IMAN: clear IP | set IE
 
-    // Claim MSI-X (preferred on qemu-xhci) or MSI (Intel Z690)
-    let mut irq_kind = "poll";
-    let mut irq_vec = 0u8;
-    if let Some(vec) = crate::irq::alloc_msi(xhci_irq) {
-        if pci.enable_msix(&[vec]) {
-            irq_kind = "msi-x";
-            irq_vec = vec;
-        } else if pci.enable_msi(vec) {
-            irq_kind = "msi";
-            irq_vec = vec;
-        } else {
-            crate::irq::free_msi(vec);
-        }
-    }
-
-    // Register global XHCI handle BEFORE starting RUN|INTE so the very first MSI
-    // interrupt is always serviced and clears IMAN.IP / USBSTS.EINT!
     let ctrl = Arc::new(Xhci {
         pci: pci.clone(),
+        bus,
         max_ports,
         started_ns: AtomicU64::new(0),
         inner: SpinLock::new(XhciInner {
@@ -1276,14 +1309,51 @@ pub fn init() -> Option<Arc<Xhci>> {
         wq: WaitQueue::new(),
         irq_count: AtomicU64::new(0),
         use_irqs: AtomicBool::new(false),
+        polled: AtomicBool::new(false),
     });
-    XHCI.set(ctrl.clone());
 
-    // Start controller: RUN (bit 0) | INTE (bit 2)
-    w32(op, (1 << 0) | (1 << 2));
+    // Claim MSI-X (preferred on qemu-xhci) or MSI (Intel Z690) BEFORE starting RUN|INTE so the very
+    // first interrupt is always serviced and clears IMAN.IP / USBSTS.EINT!
+    // The vector is reserved first, and its handler gets the controller only once MSI-X or MSI is set up on it,
+    // with a reference of its own that is never given back (a handler may still run after the vector is freed).
+    let mut irq_kind = "poll";
+    let mut irq_vec = 0u8;
+    if let Some(vec) = crate::irq::reserve_msi() {
+        if pci.enable_msix(&[vec]) {
+            irq_kind = "msi-x";
+            irq_vec = vec;
+        } else if pci.enable_msi(vec) {
+            irq_kind = "msi";
+            irq_vec = vec;
+        } else {
+            crate::irq::free_msi(vec);
+        }
+    }
+    if irq_vec != 0 { crate::irq::set_msi_ctx(irq_vec, xhci_irq, Arc::into_raw(ctrl.clone()) as usize); }
+
+    ctrl.polled.store(irq_vec == 0, Ordering::Relaxed);
+
+    // Start controller: RUN (bit 0) | INTE (bit 2, with a vector to interrupt on)
+    w32(op, (1 << 0) | if irq_vec != 0 { 1 << 2 } else { 0 });
     let dl = time::now() + 100_000_000;
     while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
+    if r32(op + 0x04) & 1 != 0 {
+        crate::println!("xhci: {} not used: it did not start (usbsts={:#x})", pci.name(), r32(op + 0x04));
+        pci.w16(4, pci.r16(4) & !0x4); // no more DMA, and so no MSI either
+        if irq_vec != 0 {
+            pci.disable_msix();
+            pci.disable_msi();
+            crate::irq::free_msi(irq_vec);
+        }
+        // Pages that the controller may still hold on to are not given back.
+        if !reset(op) {
+            crate::println!("xhci: {} not reset: its {} pages are kept", pci.name(), mem.0.len());
+            mem.keep();
+        }
+        return None;
+    }
     ctrl.started_ns.store(time::now(), Ordering::Release);
+    mem.keep();
 
     crate::println!(
         "xhci: {} {:04x}:{:04x} v{}.{:02x} ({} ports, {} slots, csz={}, {} vec {})",

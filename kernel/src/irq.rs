@@ -347,6 +347,22 @@ pub fn alloc_msi_ctx(handler: fn(u8, usize), ctx: usize) -> Option<u8> {
     None
 }
 
+/// Claim a free MSI vector with no handler yet: until `set_msi_ctx`, an interrupt on it is acknowledged and dropped.
+pub fn reserve_msi() -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    let i = MSI.iter().position(|h| h.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok())?;
+    MSI_CTX_FN[i].store(0, Ordering::Release);
+    Some(MSI_FIRST + i as u8)
+}
+
+/// Give a vector from `reserve_msi` its handler, called as `handler(vec, ctx)` (in interrupt context, before EOI).
+pub fn set_msi_ctx(vec: u8, handler: fn(u8, usize), ctx: usize) {
+    use core::sync::atomic::Ordering;
+    let i = (vec - MSI_FIRST) as usize;
+    MSI_CTX_ARG[i].store(ctx, Ordering::Release);
+    MSI_CTX_FN[i].store(handler as usize, Ordering::Release);
+}
+
 /// Release a previously allocated MSI vector.
 pub fn free_msi(vec: u8) {
     if vec >= MSI_FIRST && ((vec - MSI_FIRST) as usize) < MSI_COUNT {

@@ -271,8 +271,7 @@ static WHOLE_DISKS: SpinLock<Vec<Arc<dyn BlockDevice>>> = SpinLock::new(Vec::new
 static NEXT_SD: SpinLock<usize> = SpinLock::new(0);
 
 pub fn open_blk(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let maj = rdev >> 8;
-    let min = rdev & 0xff;
+    let (maj, min) = fs::dev::major_minor(rdev);
     let disks = DISKS.lock();
     disks
         .iter()
@@ -289,8 +288,7 @@ pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
     if (st.mode & fs::S_IFMT) != S_IFBLK {
         return Err(EINVAL);
     }
-    let maj = st.rdev >> 8;
-    let min = st.rdev & 0xff;
+    let (maj, min) = fs::dev::major_minor(st.rdev);
     let disks = DISKS.lock();
     disks
         .iter()
@@ -325,7 +323,7 @@ fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice
     // would give the node another device's number: 2048, the 129th disk's, reads as 8:0, the first
     // disk. Such a disk gets no node.
     let rdev = mkdev(major, minor);
-    if rdev >> 8 != major || rdev & 0xff != minor {
+    if fs::dev::major_minor(rdev) != (major, minor) {
         crate::println!("blk: no /dev/{}: device number {}:{} does not fit", dev_name, major, minor);
     } else if fs::dev::mknod(dev_name.as_bytes(), S_IFBLK | 0o660, rdev).is_ok() {
         inode.owns_node.store(true, Ordering::Release);

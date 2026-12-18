@@ -586,7 +586,7 @@ impl Inode for UvmRefusing {
 
 /// `open()` of a `195:N` node: `/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidiaN`.
 fn open_nv(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let minor = rdev & 0xff;
+    let minor = crate::fs::dev::minor(rdev);
     if minor == NV_CTL_MINOR {
         let d = ctl();
         if d.usage_count.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -606,7 +606,7 @@ fn open_nv(rdev: u64) -> KResult<Arc<dyn Inode>> {
 }
 
 fn open_uvm(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    if rdev & 0xff > 1 { return Err(ENXIO) }
+    if crate::fs::dev::minor(rdev) > 1 { return Err(ENXIO) }
     Ok(Arc::new(UvmRefusing { ino: alloc_ino(), rdev }))
 }
 

@@ -100,6 +100,10 @@ impl Dev {
             self.w16(c + 2, (ctl & !0x8000) | 0x4000);
         }
     }
+    /// Disable MSI.
+    pub fn disable_msi(&self) {
+        if let Some(c) = self.cap(0x05) { self.w16(c + 2, self.r16(c + 2) & !1); }
+    }
     /// Turn on MSI (PCI cap 0x05) delivering a single vector `vec`; INTx off.
     pub fn enable_msi(&self, vec: u8) -> bool {
         let Some(c) = self.cap(0x05) else { return false };

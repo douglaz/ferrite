@@ -43,12 +43,13 @@ static MINORS: SpinLock<BTreeMap<u8, OpenMinorFn>> = SpinLock::new(BTreeMap::new
 static CHRDEV_REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn open_minor(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let f = MINORS.lock().get(&((rdev & 0xff) as u8)).copied().ok_or(ENXIO)?;
+    let minor = u8::try_from(fs::dev::minor(rdev)).map_err(|_| ENXIO)?;
+    let f = MINORS.lock().get(&minor).copied().ok_or(ENXIO)?;
     f(rdev)
 }
 
 /// Whether `rdev` is a render node (`/dev/dri/renderDN`, minor 128 and up).
-pub fn is_render(rdev: u64) -> bool { rdev & 0xff >= 128 }
+pub fn is_render(rdev: u64) -> bool { fs::dev::minor(rdev) >= 128 }
 
 /// Register (or replace) a DRM minor node (`/dev/dri/cardN` or `/dev/dri/renderDN`)
 /// and populate its sysfs entries under the PCI device so `libdrm`, `libgbm`,

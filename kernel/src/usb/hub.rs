@@ -22,29 +22,30 @@ struct HubState {
     child_slots: BTreeMap<u8, (u8, String, u8)>,
 }
 
-static HUBS: SpinLock<BTreeMap<u8, HubState>> = SpinLock::new(BTreeMap::new());
-static HUB_Q: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
+/// By (bus, slot), as is the queue.
+static HUBS: SpinLock<BTreeMap<(u8, u8), HubState>> = SpinLock::new(BTreeMap::new());
+static HUB_Q: SpinLock<VecDeque<(u8, u8)>> = SpinLock::new(VecDeque::new());
 
 /// IRQ-safe Interrupt IN status-change callback for external USB hubs.
-fn on_status_change(hub_slot: u8, _dci: u8, _data: &[u8]) {
+fn on_status_change(bus: u8, hub_slot: u8, _dci: u8, _data: &[u8]) {
     {
         let mut q = HUB_Q.lock();
-        if !q.contains(&hub_slot) {
-            q.push_back(hub_slot);
+        if !q.contains(&(bus, hub_slot)) {
+            q.push_back((bus, hub_slot));
         }
     }
     super::wake_worker();
 }
 
-/// Pop the next hub slot with a pending downstream port status change.
-pub fn pop_pending() -> Option<u8> {
+/// Pop the next hub (bus, slot) with a pending downstream port status change.
+pub fn pop_pending() -> Option<(u8, u8)> {
     HUB_Q.lock().pop_front()
 }
 
 /// Remove a hub from the registry and return its downstream children for recursive teardown.
-pub fn take_children(hub_slot: u8) -> Vec<(u8, String, u8)> {
+pub fn take_children(bus: u8, hub_slot: u8) -> Vec<(u8, String, u8)> {
     HUBS.lock()
-        .remove(&hub_slot)
+        .remove(&(bus, hub_slot))
         .map(|h| h.child_slots.into_values().collect())
         .unwrap_or_default()
 }
@@ -192,7 +193,7 @@ pub fn attach(
         }
     }
 
-    HUBS.lock().insert(slot, HubState {
+    HUBS.lock().insert((ctrl.bus, slot), HubState {
         root_port,
         route_string,
         depth,
@@ -212,12 +213,12 @@ pub fn attach(
     }
 }
 
-/// Service downstream port status changes on `hub_slot` (invoked on `usb_worker`).
-pub fn handle_change(hub_slot: u8) {
-    let Some((ctrl, sysfs_pair)) = super::host_context() else { return };
+/// Service downstream port status changes on the hub in `hub_slot` of controller `bus` (invoked on `usb_worker`).
+pub fn handle_change(bus: u8, hub_slot: u8) {
+    let Some((ctrl, sysfs_pair)) = super::host_context(bus) else { return };
     let (root_port, route_string, depth, hub_speed, parent_hub_slot, parent_port, hub_sys_name, nports) = {
         let hubs = HUBS.lock();
-        let Some(h) = hubs.get(&hub_slot) else { return };
+        let Some(h) = hubs.get(&(bus, hub_slot)) else { return };
         (h.root_port, h.route_string, h.depth, h.speed, h.parent_hub_slot, h.parent_port, h.sys_name.clone(), h.nports)
     };
 
@@ -236,12 +237,12 @@ pub fn handle_change(hub_slot: u8) {
         let enabled = (status & 2) != 0;
         let c_conn = (change & 1) != 0;
         let already = HUBS.lock()
-            .get(&hub_slot)
+            .get(&(bus, hub_slot))
             .map(|h| h.child_slots.contains_key(&hp))
             .unwrap_or(false);
 
         if !connected || (already && (c_conn || !enabled)) {
-            let removed = HUBS.lock().get_mut(&hub_slot).and_then(|h| h.child_slots.remove(&hp));
+            let removed = HUBS.lock().get_mut(&(bus, hub_slot)).and_then(|h| h.child_slots.remove(&hp));
             if let Some((cslot, cname, cdevnum)) = removed {
                 super::teardown_slot(&ctrl, &sysfs_pair, cslot, &cname, cdevnum);
                 crate::println!("usb: hub {} port {} hotplug disconnect (slot {}, {})", hub_sys_name, hp, cslot, cname);
@@ -271,14 +272,14 @@ pub fn handle_change(hub_slot: u8) {
             let child_route = route_string | ((hp as u32 & 0xf) << (depth * 4));
             let (tt_slot, tt_port) = if hub_speed == 3 { (hub_slot, hp) } else { (parent_hub_slot, parent_port) };
             let child_name = format!("{}.{}", hub_sys_name, hp);
-            let Some(mut next_devnum) = super::peek_next_devnum() else { return };
+            let Some(mut next_devnum) = super::peek_next_devnum(bus) else { return };
             let sys_res = sysfs_pair.clone().ok_or(ENOENT);
             if let Some((cslot, cdevnum)) = super::enumerate_device(
                 &ctrl, &sys_res, root_port, child_route, depth + 1,
                 child_speed, tt_slot, tt_port, child_name.clone(), &mut next_devnum,
             ) {
-                super::store_next_devnum(next_devnum);
-                if let Some(h) = HUBS.lock().get_mut(&hub_slot) {
+                super::store_next_devnum(bus, next_devnum);
+                if let Some(h) = HUBS.lock().get_mut(&(bus, hub_slot)) {
                     h.child_slots.insert(hp, (cslot, child_name.clone(), cdevnum));
                 }
                 crate::println!(

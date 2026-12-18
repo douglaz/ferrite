@@ -87,7 +87,7 @@ impl Drop for MutexGuard<'_> {
 
 /// chrdev open for major 116.
 fn open(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let minor = rdev & 0xff;
+    let minor = crate::fs::dev::minor(rdev);
     let (n, typ) = ((minor / 32) as u32, minor % 32);
     let c = card(n).ok_or(ENODEV)?;
     match typ {

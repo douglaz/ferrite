@@ -78,11 +78,10 @@ pub fn set_interface(xhci: &Arc<Xhci>, slot: u8, iface: u8, alt: u8) -> Result<(
 static USB_NODES: SpinLock<Vec<Arc<UsbDevNode>>> = SpinLock::new(Vec::new());
 
 fn open_usbfs(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let min = rdev & 0xff;
-    let bus = (min / 128) as u8 + 1;
-    let dev = (min % 128) as u8 + 1;
+    let min = fs::dev::minor(rdev);
+    let (bus, dev) = (min / 128 + 1, min % 128 + 1);
     let nodes = USB_NODES.lock();
-    nodes.iter().find(|n| n.busnum == bus && n.devnum == dev)
+    nodes.iter().find(|n| n.busnum as u64 == bus && n.devnum as u64 == dev)
         .cloned()
         .map(|n| n as Arc<dyn Inode>)
         .ok_or(ENXIO)
@@ -230,11 +229,11 @@ fn make_root_hub_descriptors() -> Vec<u8> {
     out
 }
 
-fn alloc_devnum(next_devnum: &mut u8) -> u8 {
+fn alloc_devnum(bus: u8, next_devnum: &mut u8) -> u8 {
     let nodes = USB_NODES.lock();
     let mut cand = (*next_devnum).clamp(2, 127);
     for _ in 0..126 {
-        if !nodes.iter().any(|n| n.busnum == 1 && n.devnum == cand) {
+        if !nodes.iter().any(|n| n.busnum == bus && n.devnum == cand) {
             *next_devnum = if cand >= 127 { 2 } else { cand + 1 };
             return cand;
         }
@@ -322,7 +321,7 @@ pub(super) fn enumerate_device(
         return None;
     }
 
-    let devnum = alloc_devnum(next_devnum);
+    let devnum = alloc_devnum(ctrl.bus, next_devnum);
     let display_name = if !prod.is_empty() {
         if !mfg.is_empty() && !prod.starts_with(&mfg) { format!("{} {}", mfg, prod) } else { prod.clone() }
     } else {
@@ -351,7 +350,7 @@ pub(super) fn enumerate_device(
     raw_desc.extend_from_slice(&cfg_buf);
     if let Ok((rdir, bdir)) = sysfs_dirs {
         register_sysfs_device(
-            rdir, bdir, &sys_name, 1, devnum, speed_to_str(speed),
+            rdir, bdir, &sys_name, ctrl.bus, devnum, speed_to_str(speed),
             vid, pid, dev_class, &mfg, &prod, raw_desc,
         );
     }
@@ -423,6 +422,7 @@ pub(super) fn enumerate_device(
     Some((slot, devnum))
 }
 
+/// One controller and the devices on its root ports.
 struct UsbHostState {
     ctrl: Arc<Xhci>,
     sysfs_dirs: Option<(Arc<dyn Inode>, Arc<dyn Inode>)>,
@@ -430,9 +430,10 @@ struct UsbHostState {
     root_slots: alloc::collections::BTreeMap<u8, (u8, String, u8)>, // port -> (slot, sys_name, devnum)
 }
 
-static USB_HOST: SpinLock<Option<UsbHostState>> = SpinLock::new(None);
+static USB_HOSTS: SpinLock<Vec<UsbHostState>> = SpinLock::new(Vec::new());
 static USB_WORKER_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static USB_PORT_Q: SpinLock<alloc::collections::VecDeque<u8>> = SpinLock::new(alloc::collections::VecDeque::new());
+/// Root ports with a change to handle, as (bus, port).
+static USB_PORT_Q: SpinLock<alloc::collections::VecDeque<(u8, u8)>> = SpinLock::new(alloc::collections::VecDeque::new());
 static USB_PORT_WQ: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
 
 pub fn worker_ready() -> bool {
@@ -443,28 +444,29 @@ pub(super) fn wake_worker() {
     USB_PORT_WQ.wake_all();
 }
 
-pub(super) fn host_context() -> Option<(Arc<Xhci>, Option<(Arc<dyn Inode>, Arc<dyn Inode>)>)> {
-    let g = USB_HOST.lock();
-    let st = g.as_ref()?;
-    Some((st.ctrl.clone(), st.sysfs_dirs.clone()))
+/// Run `f` on the state of controller `bus`.
+fn with_host<R>(bus: u8, f: impl FnOnce(&mut UsbHostState) -> R) -> Option<R> {
+    USB_HOSTS.lock().iter_mut().find(|st| st.ctrl.bus == bus).map(f)
 }
 
-pub(super) fn peek_next_devnum() -> Option<u8> {
-    USB_HOST.lock().as_ref().map(|st| st.next_devnum)
+pub(super) fn host_context(bus: u8) -> Option<(Arc<Xhci>, Option<(Arc<dyn Inode>, Arc<dyn Inode>)>)> {
+    with_host(bus, |st| (st.ctrl.clone(), st.sysfs_dirs.clone()))
 }
 
-pub(super) fn store_next_devnum(next: u8) {
-    if let Some(st) = USB_HOST.lock().as_mut() {
-        st.next_devnum = next;
-    }
+pub(super) fn peek_next_devnum(bus: u8) -> Option<u8> {
+    with_host(bus, |st| st.next_devnum)
+}
+
+pub(super) fn store_next_devnum(bus: u8, next: u8) {
+    with_host(bus, |st| st.next_devnum = next);
 }
 
 /// Queue a hotplug port-change event onto USB's own dedicated `usb_worker` thread
 /// (IRQ-safe; never touches the shared `kworker` used by NVIDIA RM/NVKMS timers).
-pub fn enqueue_port_change(port: u8) {
+pub fn enqueue_port_change(bus: u8, port: u8) {
     {
         let mut q = USB_PORT_Q.lock();
-        if !q.contains(&port) { q.push_back(port); }
+        if !q.contains(&(bus, port)) { q.push_back((bus, port)); }
     }
     USB_PORT_WQ.wake_all();
 }
@@ -478,36 +480,36 @@ pub(super) fn teardown_slot(
     sys_name: &str,
     devnum: u8,
 ) {
-    for (cslot, cname, cdevnum) in hub::take_children(slot) {
+    for (cslot, cname, cdevnum) in hub::take_children(ctrl.bus, slot) {
         teardown_slot(ctrl, sysfs_pair, cslot, &cname, cdevnum);
     }
-    USB_DEVS.lock().retain(|d| d.slot != slot);
-    crate::sound::usb_audio::disconnect(slot);
-    uvc::disconnect(slot);
-    hid::disconnect(slot);
+    USB_DEVS.lock().retain(|d| (d.xhci.bus, d.slot) != (ctrl.bus, slot));
+    crate::sound::usb_audio::disconnect(ctrl.bus, slot);
+    uvc::disconnect(ctrl.bus, slot);
+    hid::disconnect(ctrl.bus, slot);
     // Before the slot is disabled, after which the controller can give it to another device.
     msc::disconnect(ctrl, slot);
     ctrl.disable_slot(slot);
-    unregister_sysfs_device(sysfs_pair, sys_name, 1, devnum);
+    unregister_sysfs_device(sysfs_pair, sys_name, ctrl.bus, devnum);
 }
 
 /// Deferred root-port hotplug handler invoked on `usb_worker`.
-pub fn handle_port_change(port: u8) {
-    let Some((ctrl, sysfs_pair)) = host_context() else { return };
+pub fn handle_port_change(bus: u8, port: u8) {
+    let Some((ctrl, sysfs_pair)) = host_context(bus) else { return };
     let status = ctrl.port_status(port);
     let csc = (status & (1 << 17)) != 0;
     let ped = (status & 2) != 0;
     ctrl.clear_port_change_bits(port);
     let connected = (status & 1) != 0;
 
-    let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
+    let already = with_host(bus, |st| st.root_slots.contains_key(&port)).unwrap_or(false);
     // Tear down any existing slot on disconnect OR on a rapid unplug+replug where CSC fired
     // (or PED dropped) before usb_worker ran.
     if !connected || (already && (csc || !ped)) {
-        let removed = USB_HOST.lock().as_mut().and_then(|st| st.root_slots.remove(&port));
+        let removed = with_host(bus, |st| st.root_slots.remove(&port)).flatten();
         if let Some((slot, sys_name, devnum)) = removed {
             teardown_slot(&ctrl, &sysfs_pair, slot, &sys_name, devnum);
-            crate::println!("usb: hotplug disconnect port {} (slot {}, {})", port, slot, sys_name);
+            crate::println!("usb: hotplug disconnect port {}-{} (slot {}, {})", bus, port, slot, sys_name);
         }
         // Re-read PORTSC AFTER teardown (never rely on the stale pre-teardown `connected` flag!)
         // and clear any change bits that arrived during teardown so xHCI stays armed.
@@ -553,40 +555,59 @@ pub fn handle_port_change(port: u8) {
         let force_reset = attempt > 0 || (cur_spd != 0 && cur_spd < 4);
         let Some(speed) = ctrl.reset_port(port, force_reset) else {
             crate::println!(
-                "usb: hotplug port {} reset failed (attempt {}/3, portsc={:#x})",
-                port, attempt + 1, ctrl.port_status(port)
+                "usb: hotplug port {}-{} reset failed (attempt {}/3, portsc={:#x})",
+                bus, port, attempt + 1, ctrl.port_status(port)
             );
             continue;
         };
-        let sys_name = format!("1-{}", port);
-        let Some(mut next_devnum) = peek_next_devnum() else { return };
+        let sys_name = format!("{}-{}", bus, port);
+        let Some(mut next_devnum) = peek_next_devnum(bus) else { return };
         let sys_res = sysfs_pair.clone().ok_or(ENOENT);
         if let Some((slot, devnum)) = enumerate_device(
             &ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum,
         ) {
-            if let Some(st) = USB_HOST.lock().as_mut() {
+            with_host(bus, |st| {
                 st.next_devnum = next_devnum;
                 st.root_slots.insert(port, (slot, sys_name, devnum));
-            }
+            });
             ctrl.clear_port_change_bits(port);
-            crate::println!("usb: hotplug attach port {} (slot {}, dev {})", port, slot, devnum);
+            crate::println!("usb: hotplug attach port {}-{} (slot {}, dev {})", bus, port, slot, devnum);
             return;
         }
         crate::println!(
-            "usb: hotplug port {} enumerate failed (attempt {}/3)",
-            port, attempt + 1
+            "usb: hotplug port {}-{} enumerate failed (attempt {}/3)",
+            bus, port, attempt + 1
         );
     }
 
     ctrl.clear_port_change_bits(port);
     crate::println!(
-        "usb: hotplug port {} attach failed after 3 attempts (portsc={:#x})",
-        port, ctrl.port_status(port)
+        "usb: hotplug port {}-{} attach failed after 3 attempts (portsc={:#x})",
+        bus, port, ctrl.port_status(port)
     );
 }
 
+/// Reset and enumerate every root port of `ctrl` that has no device yet.
+fn scan_root_ports(ctrl: &Arc<Xhci>) {
+    let Some((_, sysfs_pair)) = host_context(ctrl.bus) else { return };
+    let sys_res = sysfs_pair.ok_or(ENOENT);
+    for port in 1..=ctrl.max_ports {
+        if with_host(ctrl.bus, |st| st.root_slots.contains_key(&port)) != Some(false) { continue }
+        let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
+        let sys_name = format!("{}-{}", ctrl.bus, port);
+        let Some(mut next_devnum) = peek_next_devnum(ctrl.bus) else { return };
+        if let Some((slot, devnum)) = enumerate_device(ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
+            with_host(ctrl.bus, |st| {
+                st.next_devnum = next_devnum;
+                st.root_slots.insert(port, (slot, sys_name, devnum));
+            });
+        }
+    }
+}
+
 pub fn init() {
-    let Some(ctrl) = xhci::init() else { return };
+    let ctrls = xhci::init();
+    if ctrls.is_empty() { return }
     fs::dev::register_chrdev(189, "usb_device", open_usbfs);
 
     // Create /sys/devices/usb and /sys/bus/usb/devices (symlinks to /sys/devices/usb/* for libudev/lsusb)
@@ -609,47 +630,37 @@ pub fn init() {
         Ok((real_usb, bus_devs))
     })();
 
-    if let Ok((rdir, bdir)) = &sysfs_dirs {
-        register_sysfs_device(
-            rdir, bdir, "usb1", 1, 1, "5000", 0x1d6b, 0x0003, 0x09,
-            "Ferrite OS", "xHCI Host Controller", make_root_hub_descriptors(),
-        );
-    }
-
-    let mut next_devnum: u8 = 2;
-    let mut root_slots = alloc::collections::BTreeMap::new();
     // Only scan synchronously during early boot if rootfs is on USB mass storage (`root=/dev/sd*`);
     // otherwise defer port enumeration + USB 2.0 debounce to a parallel kthread (`start_async_probe`)
     // that runs concurrently with NVIDIA GSP-RM boot (cuts ~400 ms off boot and captures late USB2 ports).
     let need_sync_scan = crate::cmdline().split(' ').any(|a| a.starts_with("root=/dev/sd"));
-    if need_sync_scan {
-        for port in 1..=ctrl.max_ports {
-            let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
-            let sys_name = format!("1-{}", port);
-            if let Some((slot, devnum)) = enumerate_device(&ctrl, &sysfs_dirs, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
-                root_slots.insert(port, (slot, sys_name, devnum));
-            }
+    for ctrl in ctrls {
+        if let Ok((rdir, bdir)) = &sysfs_dirs {
+            register_sysfs_device(
+                rdir, bdir, &format!("usb{}", ctrl.bus), ctrl.bus, 1, "5000", 0x1d6b, 0x0003, 0x09,
+                "Ferrite OS", "xHCI Host Controller", make_root_hub_descriptors(),
+            );
         }
+        USB_HOSTS.lock().push(UsbHostState {
+            ctrl: ctrl.clone(),
+            sysfs_dirs: sysfs_dirs.clone().ok(),
+            next_devnum: 2,
+            root_slots: alloc::collections::BTreeMap::new(),
+        });
+        if need_sync_scan { scan_root_ports(&ctrl); }
     }
-    *USB_HOST.lock() = Some(UsbHostState {
-        ctrl,
-        sysfs_dirs: sysfs_dirs.ok(),
-        next_devnum,
-        root_slots,
-    });
 }
 
-/// Spawn USB's own dedicated `usb_worker` kernel thread to enumerate all root ports +
+/// Spawn USB's own dedicated `usb_worker` kernel thread to enumerate every controller's root ports +
 /// hubs after the 250 ms USB 2.0 connect-debounce window, then service hotplug events.
 /// Completely isolated from `kworker` so USB never blocks NVIDIA RM/NVKMS timers!
 pub fn start_async_probe() {
-    let has_ctrl = USB_HOST.lock().is_some();
-    if !has_ctrl { return }
+    let ctrls: Vec<Arc<Xhci>> = USB_HOSTS.lock().iter().map(|st| st.ctrl.clone()).collect();
+    if ctrls.is_empty() { return }
     USB_WORKER_READY.store(true, core::sync::atomic::Ordering::Release);
-    crate::task::kthread::spawn("usb_worker", || {
-        let Some((ctrl, sysfs_pair)) = host_context() else { return };
-        // Wait out remaining USB 2.0 connect-debounce window (250 ms from xHCI RUN=1)
-        let started = ctrl.started_ns.load(core::sync::atomic::Ordering::Acquire);
+    crate::task::kthread::spawn("usb_worker", move || {
+        // Wait out remaining USB 2.0 connect-debounce window (250 ms from the last xHCI's RUN=1)
+        let started = ctrls.iter().map(|c| c.started_ns.load(core::sync::atomic::Ordering::Acquire)).max().unwrap_or(0);
         let target = started.saturating_add(250_000_000);
         let now = crate::time::now();
         if now < target {
@@ -657,45 +668,40 @@ pub fn start_async_probe() {
             let _ = crate::task::wait::wait_until(&[&wq], Some(target), || -> Option<()> { None });
         }
         // Drain any Port Status Change events buffered before usb_worker started
-        let _ = ctrl.take_pending_ports();
+        for ctrl in &ctrls { let _ = ctrl.take_pending_ports(); }
         USB_PORT_Q.lock().clear();
-        let sys_res = sysfs_pair.ok_or(ENOENT);
-        for port in 1..=ctrl.max_ports {
-            let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
-            if already { continue }
-            let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
-            let sys_name = format!("1-{}", port);
-            let Some(mut next_devnum) = peek_next_devnum() else { return };
-            if let Some((slot, devnum)) = enumerate_device(&ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
-                if let Some(st) = USB_HOST.lock().as_mut() {
-                    st.next_devnum = next_devnum;
-                    st.root_slots.insert(port, (slot, sys_name, devnum));
-                }
+        for ctrl in &ctrls {
+            scan_root_ports(ctrl);
+            // Clear any residual root-port change bits after initial scan so xHCI is armed
+            // for all subsequent EV_PORT_STATUS interrupts.
+            for port in 1..=ctrl.max_ports {
+                ctrl.clear_port_change_bits(port);
             }
         }
-        // Clear any residual root-port change bits after initial scan so xHCI is armed
-        // for all subsequent EV_PORT_STATUS interrupts.
-        for port in 1..=ctrl.max_ports {
-            ctrl.clear_port_change_bits(port);
-        }
-        // Service ongoing USB hotplug events purely on interrupts (root EV_PORT_STATUS + hub Interrupt IN)
+        // Service ongoing USB hotplug events (root EV_PORT_STATUS + hub Interrupt IN), purely on interrupts where the
+        // controller has one. The others are asked for their events every 8 ms, a keyboard's usual interval: their
+        // HID reports and port changes come in that way.
+        const POLL_NS: u64 = 8_000_000;
+        let polled: Vec<&Arc<Xhci>> = ctrls.iter().filter(|c| c.is_polled()).collect();
         loop {
+            for ctrl in &polled { ctrl.poll(); }
+            let next_poll = (!polled.is_empty()).then(|| crate::time::now() + POLL_NS);
             enum UsbEv {
-                RootPort(u8),
-                Hub(u8),
+                RootPort(u8, u8),
+                Hub(u8, u8),
             }
-            let ev = crate::task::wait::wait_until(&[&USB_PORT_WQ], None, || {
-                if let Some(p) = USB_PORT_Q.lock().pop_front() {
-                    return Some(UsbEv::RootPort(p));
+            let ev = crate::task::wait::wait_until(&[&USB_PORT_WQ], next_poll, || {
+                if let Some((bus, p)) = USB_PORT_Q.lock().pop_front() {
+                    return Some(UsbEv::RootPort(bus, p));
                 }
-                if let Some(h) = hub::pop_pending() {
-                    return Some(UsbEv::Hub(h));
+                if let Some((bus, h)) = hub::pop_pending() {
+                    return Some(UsbEv::Hub(bus, h));
                 }
                 None
             });
             match ev {
-                Ok(UsbEv::RootPort(p)) => handle_port_change(p),
-                Ok(UsbEv::Hub(h)) => hub::handle_change(h),
+                Ok(UsbEv::RootPort(bus, p)) => handle_port_change(bus, p),
+                Ok(UsbEv::Hub(bus, h)) => hub::handle_change(bus, h),
                 Err(_) => {}
             }
         }

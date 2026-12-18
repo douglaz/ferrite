@@ -202,7 +202,7 @@ impl Inode for I2cFile {
 }
 
 fn open_i2c(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let minor = (rdev & 0xff) as u32;
+    let minor = crate::fs::dev::minor(rdev) as u32;
     let g = ADAPTERS.lock();
     let adapter = g.iter().copied().find(|a| a.index == minor).ok_or(ENODEV)?;
     if !adapter.active.load(Ordering::Acquire) {

@@ -6,7 +6,11 @@ use crate::errno::*;
 use super::*;
 use super::tmpfs::TmpDir;
 
-pub const fn mkdev(major: u64, minor: u64) -> u64 { (major << 8) | minor }
+/// A device number as Linux encodes it (`new_encode_dev`): the minor's bits above 8 go to bit 20 and up.
+pub const fn mkdev(major: u64, minor: u64) -> u64 { (major << 8) | (minor & 0xff) | ((minor & !0xff) << 12) }
+pub const fn major_minor(rdev: u64) -> (u64, u64) { ((rdev >> 8) & 0xfff, (rdev & 0xff) | ((rdev >> 12) & !0xff)) }
+/// The whole minor. A driver's open takes it from here: the low byte alone would make minor 256 another name for 0.
+pub const fn minor(rdev: u64) -> u64 { major_minor(rdev).1 }
 
 #[cold]
 #[inline(never)]
@@ -62,7 +66,7 @@ impl Inode for Mem {
 static MEMDEVS: crate::sync::Once<[Arc<dyn Inode>; 5]> = crate::sync::Once::new();
 
 pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let (maj, min) = (rdev >> 8, rdev & 0xff);
+    let (maj, min) = major_minor(rdev);
     match (maj, min) {
         (1, 3) => Ok(MEMDEVS.get()[0].clone()),
         (1, 5) => Ok(MEMDEVS.get()[1].clone()),
@@ -73,7 +77,7 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
         (5, 1) | (4, 64) => Ok(crate::tty::console()),
         (5, 2) => crate::tty::open_ptmx(),
         (10, 229) => Ok(super::fuse::FuseDev::open()),
-        (136..=143, min) => crate::tty::open_pts((((maj - 136) << 8) | min) as u32),
+        (136..=143, 0..=255) => crate::tty::open_pts((((maj - 136) << 8) | min) as u32),
         _ => {
             let open = CHRDEVS.lock().iter().find(|c| c.0 == maj).map(|c| c.2);
             match open { Some(f) => f(rdev), None => Err(ENXIO) }

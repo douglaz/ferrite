@@ -45,6 +45,7 @@ enum HidKind {
 }
 
 struct HidInst {
+    bus: u8,
     slot: u8,
     dci: u8,
     dev: Arc<InputDevice>,
@@ -142,13 +143,13 @@ fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize 
     }
 }
 
-fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
+fn on_hid_report(bus: u8, slot: u8, dci: u8, data: &[u8]) {
     let mut vt_feed = [0u8; 48];
     let mut vt_len = 0usize;
     let grabbed;
     {
         let mut hids = HIDS.lock();
-        let Some(h) = hids.iter_mut().find(|x| x.slot == slot && x.dci == dci) else { return };
+        let Some(h) = hids.iter_mut().find(|x| x.bus == bus && x.slot == slot && x.dci == dci) else { return };
         grabbed = h.dev.grabbed();
         match &mut h.kind {
             HidKind::Keyboard { prev, caps } => {
@@ -328,7 +329,7 @@ pub fn attach(
     }
 
     let id = InputId { bustype: BUS_USB, vendor: vid, product: pid, version: 0x0111 };
-    let phys = format!("usb-xhci-port{}/input{}", port, iface_num);
+    let phys = format!("usb-xhci{}-port{}/input{}", xhci.bus, port, iface_num);
     let mut idev = input::new_device(name, phys, id);
     let kind = if protocol == 1 {
         idev.ev_bits |= 1u64 << EV_KEY;
@@ -351,16 +352,16 @@ pub fn attach(
         HidKind::Mouse { layout, prev_btns: 0 }
     };
     let dev = input::register(idev);
-    HIDS.lock().push(HidInst { slot, dci, dev, kind });
+    HIDS.lock().push(HidInst { bus: xhci.bus, slot, dci, dev, kind });
     xhci.start_intr_in(slot, dci, xfer_len, on_hid_report);
 }
 
-/// Remove any HID instances associated with a hot-unplugged USB slot,
+/// Remove any HID instances associated with a hot-unplugged USB slot of controller `bus`,
 /// cleanly releasing any held keys so modifiers never stay stuck.
-pub fn disconnect(slot: u8) {
+pub fn disconnect(bus: u8, slot: u8) {
     let mut hids = HIDS.lock();
     for h in hids.iter_mut() {
-        if h.slot != slot {
+        if (h.bus, h.slot) != (bus, slot) {
             continue;
         }
         if let HidKind::Keyboard { prev, .. } = &mut h.kind {
@@ -386,5 +387,5 @@ pub fn disconnect(slot: u8) {
             }
         }
     }
-    hids.retain(|h| h.slot != slot);
+    hids.retain(|h| (h.bus, h.slot) != (bus, slot));
 }

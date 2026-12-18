@@ -274,7 +274,8 @@ struct UvcDevice {
 }
 
 static UVC_DEVS: SpinLock<Vec<Arc<UvcDevice>>> = SpinLock::new(Vec::new());
-static PROBED_UVC_SLOTS: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
+/// By (bus, slot).
+static PROBED_UVC_SLOTS: SpinLock<Vec<(u8, u8)>> = SpinLock::new(Vec::new());
 static CHRDEV_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 fn ep_to_dci(ep_addr: u8) -> u8 {
@@ -631,10 +632,10 @@ impl UvcDevice {
     }
 }
 
-fn uvc_irq_cb(slot: u8, dci: u8, trb_pa: u64, cc: u8, residual: u32) {
+fn uvc_irq_cb(bus: u8, slot: u8, dci: u8, trb_pa: u64, cc: u8, residual: u32) {
     let target = {
         let g = UVC_DEVS.lock();
-        g.iter().find(|d| d.slot == slot && d.alts.iter().any(|a| ep_to_dci(a.ep_addr) == dci)).cloned()
+        g.iter().find(|d| d.xhci.bus == bus && d.slot == slot && d.alts.iter().any(|a| ep_to_dci(a.ep_addr) == dci)).cloned()
     };
     if let Some(dev) = target {
         dev.on_xfer(trb_pa, cc, residual);
@@ -751,7 +752,7 @@ impl Inode for UvcFile {
                 let mut cap = [0u8; 104];
                 put_cstr(&mut cap[0..16], "uvcvideo");
                 put_cstr(&mut cap[16..48], &self.dev.name);
-                put_cstr(&mut cap[48..80], &format!("usb-xhci-slot{}", self.dev.slot));
+                put_cstr(&mut cap[48..80], &format!("usb-xhci{}-slot{}", self.dev.xhci.bus, self.dev.slot));
                 let ver: u32 = (6 << 16) | (12 << 8);
                 cap[80..84].copy_from_slice(&ver.to_le_bytes());
                 let caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_DEVICE_CAPS;
@@ -1025,7 +1026,7 @@ fn interval_to_fract(ival_100ns: u32) -> (u32, u32) {
 }
 
 fn open_v4l2(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let minor = (rdev & 0xff) as u32;
+    let minor = fs::dev::minor(rdev) as u32;
     let dev = UVC_DEVS.lock().iter().find(|d| d.minor == minor).cloned().ok_or(ENODEV)?;
     Ok(Arc::new(UvcFile { dev, ino: fs::alloc_ino(), rdev }))
 }
@@ -1063,7 +1064,7 @@ fn register_sysfs_video(minor: u32, name: &str) {
 pub fn probe_device(dev: &UsbDeviceInfo) {
     {
         let mut probed = PROBED_UVC_SLOTS.lock();
-        if probed.contains(&dev.slot) { return }
+        if probed.contains(&(dev.xhci.bus, dev.slot)) { return }
         let mut has_vc = false;
         let cfg = &dev.config_desc;
         let mut pos = 0usize;
@@ -1078,7 +1079,7 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             pos += dlen;
         }
         if !has_vc { return }
-        probed.push(dev.slot);
+        probed.push((dev.xhci.bus, dev.slot));
     }
 
     let cfg = &dev.config_desc;
@@ -1273,11 +1274,11 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
     );
 }
 
-pub fn disconnect(slot: u8) {
-    PROBED_UVC_SLOTS.lock().retain(|&s| s != slot);
+pub fn disconnect(bus: u8, slot: u8) {
+    PROBED_UVC_SLOTS.lock().retain(|&s| s != (bus, slot));
     let devs = UVC_DEVS.lock().clone();
     for d in devs {
-        if d.slot == slot {
+        if d.xhci.bus == bus && d.slot == slot {
             d.disconnected.store(true, Ordering::Release);
             d.stop_streaming();
         }

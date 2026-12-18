@@ -182,7 +182,8 @@ struct UsbAudioStream {
 }
 
 static ACTIVE_STREAMS: SpinLock<Vec<Arc<UsbAudioStream>>> = SpinLock::new(Vec::new());
-static PROBED_SLOTS: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
+/// By (bus, slot).
+static PROBED_SLOTS: SpinLock<Vec<(u8, u8)>> = SpinLock::new(Vec::new());
 static BLUE_YETI_RESET_DONE: AtomicBool = AtomicBool::new(false);
 
 fn ep_to_dci(ep_addr: u8) -> u8 {
@@ -548,11 +549,11 @@ impl UsbAudioStream {
     }
 }
 
-fn usb_audio_irq_cb(slot: u8, dci: u8, trb_pa: u64, cc: u8, residual: u32) {
+fn usb_audio_irq_cb(bus: u8, slot: u8, dci: u8, trb_pa: u64, cc: u8, residual: u32) {
     let target = {
         let g = ACTIVE_STREAMS.lock();
         g.iter().find(|s| {
-            s.cfg.slot == slot && s.cfg.alts.iter().any(|a| ep_to_dci(a.ep_addr) == dci)
+            s.cfg.xhci.bus == bus && s.cfg.slot == slot && s.cfg.alts.iter().any(|a| ep_to_dci(a.ep_addr) == dci)
         }).cloned()
     };
     if let Some(st) = target {
@@ -954,7 +955,7 @@ fn unique_card_id(base: &str) -> String {
 pub fn probe_device(dev: &UsbDeviceInfo) {
     {
         let mut probed = PROBED_SLOTS.lock();
-        if probed.contains(&dev.slot) { return }
+        if probed.contains(&(dev.xhci.bus, dev.slot)) { return }
         // Quick scan for Audio Control interface (class 1, subclass 1) before claiming slot
         let mut has_ac = false;
         let cfg = &dev.config_desc;
@@ -970,7 +971,7 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             pos += dlen;
         }
         if !has_ac { return }
-        probed.push(dev.slot);
+        probed.push((dev.xhci.bus, dev.slot));
     }
 
     let cfg = &dev.config_desc;
@@ -1415,7 +1416,8 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             alloc::boxed::Box::new(move || {
                 crate::task::kthread::enqueue(move || {
                     let still_yeti = ACTIVE_STREAMS.lock().iter().any(|s| {
-                        s.cfg.slot == slot
+                        s.cfg.xhci.bus == xhci.bus
+                            && s.cfg.slot == slot
                             && s.cfg.vid == 0x046d
                             && s.cfg.pid == 0x0ab7
                             && !s.disconnected.load(Ordering::Acquire)
@@ -1442,14 +1444,14 @@ pub fn probe() {
 }
 
 /// Cleanly tear down streams and unregister the ALSA card for a hot-unplugged USB slot.
-pub fn disconnect(slot: u8) {
-    PROBED_SLOTS.lock().retain(|&s| s != slot);
+pub fn disconnect(bus: u8, slot: u8) {
+    PROBED_SLOTS.lock().retain(|&s| s != (bus, slot));
     let mut removed: Vec<Arc<UsbAudioStream>> = Vec::new();
     {
         let mut active = ACTIVE_STREAMS.lock();
         let mut i = 0;
         while i < active.len() {
-            if active[i].cfg.slot == slot {
+            if active[i].cfg.xhci.bus == bus && active[i].cfg.slot == slot {
                 removed.push(active.swap_remove(i));
             } else {
                 i += 1;

@@ -881,7 +881,7 @@ pub fn panic_mode() {
 }
 
 fn open_fb(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    if (rdev & 0xff) == 0 {
+    if crate::fs::dev::minor(rdev) == 0 {
         Ok(FB.get().clone() as Arc<dyn Inode>)
     } else {
         Err(ENXIO)

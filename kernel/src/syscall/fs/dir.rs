@@ -167,7 +167,7 @@ pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
     check_dir_write(&d)?;
     let um = current().umask();
-    d.create(&name, typ | (mode & ALLPERMS & !um), dev)?;
+    d.create(&name, typ | (mode & ALLPERMS & !um), dev as u32 as u64)?; // the device number has 32 bits, as on Linux
     if fs::inotify::has_watches() {
         let isdir = if typ == S_IFDIR { fs::inotify::IN_ISDIR } else { 0 };
         fs::inotify::notify_inode(&d, fs::inotify::IN_CREATE | isdir, 0, &name);

@@ -319,7 +319,7 @@ static DEVS: SpinLock<Vec<Arc<InputDevice>>> = SpinLock::new(Vec::new());
 static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn open_input(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let min = rdev & 0xff;
+    let min = fs::dev::minor(rdev);
     if min < 64 { return Err(ENXIO) }
     let idx = (min - 64) as usize;
     let devs = DEVS.lock();

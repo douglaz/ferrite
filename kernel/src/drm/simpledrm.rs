@@ -464,7 +464,7 @@ impl Inode for DrmFile {
 }
 
 fn open_card(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    if rdev & 0xff != 0 || DEV.try_get().is_none() { return Err(ENXIO) }
+    if crate::fs::dev::minor(rdev) != 0 || DEV.try_get().is_none() { return Err(ENXIO) }
     let f = DrmFile {
         ino: crate::fs::alloc_ino(),
         handles: Handles::new(),

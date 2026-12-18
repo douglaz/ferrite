@@ -64,7 +64,7 @@ type Rm = PerFileRm<256, NoHardware>;
 struct NvFile { ino: u64, rdev: u64, rm: SpinLock<Box<Rm>>, sys_params: SpinLock<u64> }
 
 impl NvFile {
-    fn control(&self) -> bool { self.rdev & 0xff == NV_CTL_MINOR }
+    fn control(&self) -> bool { crate::fs::dev::minor(self.rdev) == NV_CTL_MINOR }
 
     /// One escape with its `size`-byte block at user address `arg`.
     fn escape(&self, nr: u32, size: usize, arg: u64) -> KResult<i64> {
@@ -209,13 +209,13 @@ impl Inode for UvmFile {
 }
 
 fn open_nv(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    let minor = (rdev & 0xff) as usize;
+    let minor = crate::fs::dev::minor(rdev) as usize;
     if minor as u64 != NV_CTL_MINOR && minor >= super::GPUS.lock().len() { return Err(ENODEV) }
     Ok(Arc::new(NvFile { ino: alloc_ino(), rdev, rm: SpinLock::new(Box::new(Rm::new())), sys_params: SpinLock::new(0) }))
 }
 
 fn open_uvm(rdev: u64) -> KResult<Arc<dyn Inode>> {
-    if rdev & 0xff > 1 { return Err(ENXIO) }
+    if crate::fs::dev::minor(rdev) > 1 { return Err(ENXIO) }
     Ok(Arc::new(UvmFile { ino: alloc_ino(), rdev, file: SpinLock::new(Box::new(Uvm::new())) }))
 }
 

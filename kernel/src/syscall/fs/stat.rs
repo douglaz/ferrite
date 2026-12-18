@@ -131,8 +131,9 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> R {
         w64(&mut b, o, t.0 as u64);
         w32(&mut b, o + 8, t.1 as u32);
     }
-    w32(&mut b, 128, (s.rdev >> 8) as u32 & 0xfff);
-    w32(&mut b, 132, (s.rdev & 0xff) as u32);
+    let (major, minor) = crate::fs::dev::major_minor(s.rdev);
+    w32(&mut b, 128, major as u32);
+    w32(&mut b, 132, minor as u32);
     w32(&mut b, 136, (s.dev >> 8) as u32);
     w32(&mut b, 140, (s.dev & 0xff) as u32);
     w64(&mut b, 144, s.dev.max(1)); // stx_mnt_id
