@@ -138,10 +138,11 @@ pub fn mark_ram_ring_panic() {
     unsafe { (*ring_ptr()).panicked = 1; }
 }
 
-/// Snapshot the kernel log ring for `/proc/kmsg` and boot telemetry dumps.
+/// Snapshot the kernel log ring for `/proc/kmsg`, boot telemetry dumps and the panic log. On the CPU that reports
+/// a panic it never waits for the console lock: while a CPU that has not stopped holds it, the snapshot is empty.
 pub fn kmsg_snapshot() -> alloc::vec::Vec<u8> {
     if !RING_READY.load(Ordering::Acquire) { return alloc::vec::Vec::new(); }
-    let _g = LOCK.lock();
+    let Some(_g) = LOCK.lock_for_report() else { return alloc::vec::Vec::new() };
     let mut out = alloc::vec::Vec::new();
     unsafe {
         let r = &*ring_ptr();
@@ -181,7 +182,7 @@ pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
 /// Raw bytes, no newline translation (the tty layer does OPOST).
 pub fn write_raw(buf: &[u8]) {
     let need_wake = {
-        let mut g = LOCK.lock();
+        let Some(mut g) = LOCK.lock_for_report() else { return buf.iter().for_each(|&b| putb(b)) };
         for &b in buf { g.tx_byte(b); }
         g.finish_tx()
     };
@@ -199,9 +200,10 @@ pub fn start_tx_kthread() {
 
 /// Synchronously drain any buffered async COM1 bytes (bounded to 250 ms) before
 /// poweroff, reboot, or kexec so trailing log lines are never lost.
+/// After a panic (serial output is then direct) it returns without waiting for the console lock.
 pub fn flush_serial() {
     {
-        let _g = LOCK.lock();
+        let _g = LOCK.lock_for_report();
         TX_ASYNC.store(false, Ordering::Release);
     }
     if !COM1_PRESENT.load(Ordering::Relaxed) || PANIC_MODE.load(Ordering::Relaxed) {
@@ -355,7 +357,7 @@ static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 /// Emit plain text to COM1 serial + RAM log ring, and pre-styled ANSI directly to `fbcon`.
 pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {
     let need_wake = {
-        let mut g = LOCK.lock();
+        let Some(mut g) = LOCK.lock_for_report() else { return Serial.write_str(plain).unwrap_or(()) };
         let bytes = plain.as_bytes();
         for &b in bytes {
             if b == b'\n' { g.tx_byte(b'\r'); }
@@ -462,16 +464,30 @@ impl Write for Con<'_> {
 
 pub fn _print(args: fmt::Arguments) {
     let need_wake = {
-        let mut g = LOCK.lock();
+        let Some(mut g) = LOCK.lock_for_report() else { return Serial.write_fmt(args).unwrap_or(()) };
         let _ = Con(&mut g).write_fmt(args);
         g.finish_tx()
     };
     if need_wake { wake_tx(); }
 }
-pub unsafe fn force_unlock() {
+
+/// COM1 alone, without the console's lock or buffers: what the panic report writes while another CPU that has not
+/// stopped holds the lock.
+struct Serial;
+impl Write for Serial {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            if b == b'\n' { putb(b'\r'); }
+            putb(b);
+        }
+        Ok(())
+    }
+}
+
+/// The panic report's console: serial output is written at once, not queued for the drainer.
+pub fn panic_mode() {
     PANIC_MODE.store(true, Ordering::Release);
     TX_ASYNC.store(false, Ordering::Release);
-    unsafe { LOCK.force_unlock() }
 }
 
 #[macro_export]

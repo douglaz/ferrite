@@ -296,15 +296,14 @@ fn start_init(path: &[u8]) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::irq_disable();
+    if !arch::smp::claim_panic() { arch::smp::halt_stopped() }
     let depth = PANIC_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     console::port80(0xEE);
     if depth == 0 {
         arch::smp::stop_other_cpus();
     }
-    unsafe {
-        console::force_unlock();
-        fb::force_unlock_panic();
-    }
+    console::panic_mode();
+    fb::panic_mode();
     let cpu = arch::gdt::cpu_id_safe();
     println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
     println!("{}", info);

@@ -429,13 +429,14 @@ pub fn sys_kexec_file_load(
             }
         }
 
-        // 6. Build PVH start_info + modlist + cmdline + memmap + KexecParams in 4 low pages (16 KiB)
+        // 6. Build PVH start_info + modlist + cmdline + memmap + KexecParams in contiguous low pages
         //    +0x0000: PvhStartInfo
         //    +0x0040: PvhModEntry
         //    +0x0080: KexecParams
         //    +0x1000: cmdline (up to 4096 bytes)
-        //    +0x2000: RawMemEntry[..128]
-        let bi_pa = alloc_low(&mut runs, 2, min_pfn)?; // order 2 = 16 KiB
+        //    +0x2000: the whole memory map, RawMemEntry[..raw_mm.len()]
+        let bi_pages = (0x2000 + size_of_val(raw_mm)).div_ceil(4096);
+        let bi_pa = alloc_low(&mut runs, bi_pages.next_power_of_two().trailing_zeros() as usize, min_pfn)?;
         let si_pa = bi_pa;
         let mod_pa = bi_pa + 0x40;
         let params_pa = bi_pa + 0x80;

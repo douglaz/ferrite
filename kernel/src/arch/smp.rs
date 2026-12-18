@@ -6,7 +6,7 @@
 //! - Panic NMI stop-other-CPUs support.
 use alloc::boxed::Box;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt, syscall, trap};
 use crate::mm::{frame, p2v, paging, v2p};
 
@@ -188,12 +188,80 @@ pub fn release_aps() {
     SMP_SCHED_READY.store(true, Ordering::Release);
 }
 
-/// Freeze all other online CPUs via NMI during a kernel panic.
+/// The CPU that reports the panic, plus 1; 0 while there is none.
+static PANIC_CPU: AtomicU32 = AtomicU32::new(0);
+
+/// Make this CPU the one that reports the panic. False if another already is: the caller then stops, without a
+/// word, since two reports at once would contend for the console. The same CPU may ask again (a panic in a panic).
+pub fn claim_panic() -> bool {
+    let me = gdt::cpu_id_safe() + 1;
+    PANIC_CPU.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire).map_or_else(|owner| owner == me, |_| true)
+}
+/// Whether this CPU is the one that reports the panic.
+pub fn is_panic_cpu() -> bool { PANIC_CPU.load(Ordering::Acquire) == gdt::cpu_id_safe() + 1 }
+
+/// CPUs that may run kernel code, by number: the BSP, and each AP from the moment it takes NMIs and can send them,
+/// its local APIC on. That is before it enables machine checks or first uses the console (and before it counts
+/// itself online).
+static STARTED_CPUS: AtomicU64 = AtomicU64::new(1);
+/// CPUs stopped for good by a panic or a kexec. A CPU sets its own bit, then never runs kernel code again.
+static STOPPED_CPUS: AtomicU64 = AtomicU64::new(0);
+
+/// This CPU's number, found from its local APIC ID among the started CPUs. It does not read GS, which is still
+/// the user's when the stopping NMI arrives between a system call's `swapgs` and its `sysretq`. None: no started
+/// CPU has this ID, or only part of the ID could be read.
+fn cpu_by_apic_id() -> Option<usize> {
+    let started = STARTED_CPUS.load(Ordering::SeqCst);
+    // Only the BSP runs. Its local APIC may not be set up yet, and is not asked.
+    if started == 1 { return Some(0) }
+    let is_started = |c: usize| started & (1 << c) != 0;
+    // The ID register is an MSR only in x2APIC mode (IA32_APIC_BASE bit 10). Out of that mode CPUID gives the ID:
+    // all 32 bits in leaf 0x1F or 0x0B, where the CPU has one (EBX[15:0] of its subleaf 0 is then not 0).
+    let id = if unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) } & (1 << 10) != 0 {
+        crate::irq::apic_id()
+    } else {
+        let max_leaf = cpu::cpuid(0, 0).0;
+        let whole = |leaf: u32| (leaf <= max_leaf).then(|| cpu::cpuid(leaf, 0)).filter(|&(_, ebx, ..)| ebx & 0xffff != 0);
+        match whole(0x1F).or_else(|| whole(0x0B)) {
+            Some((.., edx)) => edx,
+            // Leaf 1 has the low 8 bits only. They name one CPU as long as no started CPU's ID is longer.
+            None if (0..MAX_CPUS).all(|c| !is_started(c) || apic_id_of(c) < 256) => cpu::cpuid(1, 0).1 >> 24,
+            None => return None,
+        }
+    };
+    (0..MAX_CPUS).find(|&c| is_started(c) && apic_id_of(c) == id)
+}
+
+/// Stop this CPU for good, and say so to the CPU that stops the others. It may be called with the user's GS.
+pub fn halt_stopped() -> ! {
+    cpu::irq_disable();
+    if let Some(c) = cpu_by_apic_id() {
+        STOPPED_CPUS.fetch_or(1 << c, Ordering::SeqCst);
+    }
+    loop { cpu::halt() }
+}
+
+/// Stop every other CPU, during a panic or before a kexec: an NMI to each started CPU, then up to 100 ms for each
+/// to say it has stopped. One that does not may still be using what it holds (`others_stopped` stays false).
 pub fn stop_other_cpus() {
     PANICKING.store(true, Ordering::SeqCst);
-    if online_cpus() > 1 {
-        crate::irq::send_nmi_others();
+    // An AP marks itself started, then reads PANICKING: it either sees it and stops, or is seen here.
+    let others = STARTED_CPUS.load(Ordering::SeqCst) & !(1 << gdt::cpu_id_safe());
+    let mut m = others & !STOPPED_CPUS.load(Ordering::SeqCst);
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        crate::irq::send_nmi(apic_id_of(c));
     }
+    let end = crate::time::now().saturating_add(100_000_000);
+    while !others_stopped() && crate::time::now() < end {
+        cpu::pause();
+    }
+}
+
+/// Whether every other started CPU has stopped for good, so that a lock one of them holds can be taken from it.
+pub fn others_stopped() -> bool {
+    STARTED_CPUS.load(Ordering::SeqCst) & !STOPPED_CPUS.load(Ordering::SeqCst) & !(1 << gdt::cpu_id_safe()) == 0
 }
 
 /// Read Intel hybrid core type (CPUID leaf 0x1A): 0x40 = P-core, 0x20 = E-core, 0 = uniform/VM.
@@ -211,9 +279,10 @@ fn detect_core_type() -> u8 {
 /// CR4 (FSGSBASE/PCIDE/OSXSAVE/SMEP/SMAP), XCR0, PAT, TSC_AUX, syscall MSRs,
 /// hybrid core type, and the BSP's TSC_ADJUST (`check_tsc_adjust` compares each AP's).
 pub fn init_cpu_local(cpu_id: u32) {
-    let (_, _, c1, _) = cpu::cpuid(1, 0);
+    let (_, _, c1, d1) = cpu::cpuid(1, 0);
     let (_, b7, _, _) = cpu::cpuid(7, 0);
     let mut cr4 = cpu::read_cr4();
+    if d1 & (1 << 7) != 0 { cr4 |= 1 << 6; }   // MCE: a machine check is reported, not a silent reset
     if b7 & 1 != 0 { cr4 |= 1 << 16; }        // FSGSBASE
     if c1 & (1 << 17) != 0 { cr4 |= 1 << 17; } // PCIDE (CR3 low 12 bits are 0 here)
     cr4 |= 1 << 18;                            // OSXSAVE
@@ -274,13 +343,16 @@ extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base
     let mc_top = ist_base + (3 * gdt::IST_STACK_SIZE) as u64;
     unsafe { gdt::init_percpu(pc, cpu_id as u32, apic_id as u32, df_top, nmi_top, mc_top) };
     trap::load();
-    init_cpu_local(cpu_id as u32);
+    // The local APIC first: once started, this CPU may be the one that panics and sends the others their NMI.
     crate::irq::init_local();
     if AP_START[start as usize].compare_exchange(AP_PENDING, AP_ONLINE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // Too late: the BSP has given this CPU up, and its number may already be another's.
         cpu::irq_disable();
         loop { cpu::halt() }
     }
+    STARTED_CPUS.fetch_or(1 << cpu_id, Ordering::SeqCst);
+    if PANICKING.load(Ordering::SeqCst) { halt_stopped() }
+    init_cpu_local(cpu_id as u32);
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     AP_ACK.store(cpu_id as u32, Ordering::Release);
     check_tsc_adjust(cpu_id as u32);

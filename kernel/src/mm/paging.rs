@@ -60,6 +60,12 @@ pub fn invpcid_single(id: u16) {
     }
 }
 
+#[inline]
+fn alloc_pt_pa(what: &str) -> u64 {
+    let Some(pfn) = frame::alloc_zeroed() else { panic!("paging: out of memory allocating {}", what) };
+    (pfn as u64) * 4096
+}
+
 fn overlaps_any(lo: u64, hi: u64, ranges: &[(u64, u64)]) -> bool {
     ranges.iter().any(|&(s, e)| e > s && s < hi && e > lo)
 }
@@ -68,14 +74,9 @@ fn overlaps_any(lo: u64, hi: u64, ranges: &[(u64, u64)]) -> bool {
 /// - Below 4 GiB: 2 MiB pages covering ONLY actual RAM, ACPI/NVS, kernel, initrd,
 ///   and 0..2 MiB low memory — leaving the PCI MMIO hole / LAPIC / IOAPIC unmapped
 ///   so there are ZERO WB-over-MMIO cacheability aliases on bare metal.
-/// - At/above 4 GiB: 1 GiB pages ONLY for GiB slots overlapping actual RAM/ACPI/initrd
-///   (never covering 64-bit PCI BARs such as RTX 5090 BAR1).
-#[inline]
-fn alloc_pt_pa(what: &str) -> u64 {
-    let Some(pfn) = frame::alloc_zeroed() else { panic!("paging: out of memory allocating {}", what) };
-    (pfn as u64) * 4096
-}
-
+/// - At/above 4 GiB: exactly the RAM/ACPI/initrd pages, in the largest pages that fit. No MTRR covers a
+///   hole up there, so a write-back mapping that reaches past the end of RAM (memory the firmware kept,
+///   no memory at all, or a 64-bit PCI BAR) lets the CPU access it speculatively.
 pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64, u64), rsdp: u64) {
     let pml4 = alloc_pt_pa("pml4");
     let t = table(pml4);
@@ -106,13 +107,12 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
         }
         pt[g] = pd_pa | P | W;
     }
-    // >= 4 GiB: 1 GiB pages ONLY where RAM/ACPI/initrd exist
-    for i in 4..gib as usize {
-        let lo = (i as u64) << 30;
-        let hi = lo + (1 << 30);
-        if overlaps_any(lo, hi, ram) || overlaps_any(lo, hi, acpi) || overlaps_any(lo, hi, &extra) {
-            pt[i] = lo | P | W | PS | G | NX;
-        }
+    // >= 4 GiB: whole pages of RAM only (as `frame` takes them); every page ACPI tables and the initrd touch
+    let whole = ram.iter().map(|&(s, e)| (s.saturating_add(0xfff) & !0xfff, e & !0xfff));
+    let touched = acpi.iter().chain(&extra).map(|&(s, e)| (s & !0xfff, e.saturating_add(0xfff) & !0xfff));
+    for (s, e) in whole.chain(touched) {
+        let mut a = s.max(4 << 30);
+        while a < e { a += map_direct(pt, a, e - a); }
     }
     t[256] = pdpt | P | W;
     // pre-create the remaining kernel PDPTs so every user PML4 can share them
@@ -138,6 +138,25 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
             cpu::write_cr4(cpu::read_cr4() | (1 << 17)); // PCIDE
         }
     }
+}
+
+/// Map the start of `[a, a + len)` (page-aligned, at or above 4 GiB) in the direct map's PDPT, in one page of
+/// the largest size that fits where nothing smaller is mapped yet. Returns the length mapped.
+fn map_direct(pdpt: &mut [u64; 512], a: u64, len: u64) -> u64 {
+    const LEAF: u64 = P | W | G | NX;
+    fn down(e: &mut u64) -> &'static mut [u64; 512] {
+        if *e & P == 0 { *e = alloc_pt_pa("direct map") | P | W; }
+        table(*e & ADDR_MASK)
+    }
+    let fits = |size: u64, e: u64| a & (size - 1) == 0 && len >= size && e & P == 0;
+    let l3 = &mut pdpt[(a >> 30) as usize];
+    if *l3 & PS != 0 { return (1 << 30) - (a & ((1 << 30) - 1)) }
+    if fits(1 << 30, *l3) { *l3 = a | LEAF | PS; return 1 << 30 }
+    let l2 = &mut down(l3)[((a >> 21) & 511) as usize];
+    if *l2 & PS != 0 { return (2 << 20) - (a & ((2 << 20) - 1)) }
+    if fits(2 << 20, *l2) { *l2 = a | LEAF | PS; return 2 << 20 }
+    down(l2)[((a >> 12) & 511) as usize] = a | LEAF;
+    4096
 }
 
 pub fn kernel_pml4() -> u64 { unsafe { KERNEL_PML4 } }

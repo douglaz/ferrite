@@ -131,18 +131,44 @@ pub fn load() {
     unsafe { asm!("lidt [{}]", in(reg) &d, options(nostack)) };
 }
 
+/// A machine check: stop, with what the CPU's error banks hold in the panic message. It may have come in the middle
+/// of a console write, and an Intel CPU sends it to every CPU at once. So one CPU claims the report, the others stop
+/// here, and nothing is printed before the panic has stopped them.
+fn machine_check(f: &TrapFrame) -> ! {
+    super::cpu::irq_disable();
+    if !super::smp::claim_panic() { super::smp::halt_stopped() }
+    panic!("machine check (hardware error) at rip={:#x}{}", f.rip, MachineCheckBanks);
+}
+
+/// This CPU's machine-check banks that hold an error, a line each.
+struct MachineCheckBanks;
+impl core::fmt::Display for MachineCheckBanks {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        use super::cpu::{cpuid, rdmsr};
+        if cpuid(1, 0).3 & (1 << 14) == 0 { return Ok(()) }
+        let banks = unsafe { rdmsr(0x179) } as u32 & 0xff; // IA32_MCG_CAP
+        for b in 0..banks.min(32) {
+            let status = unsafe { rdmsr(0x401 + 4 * b) }; // IA32_MCi_STATUS: valid, bit 63; address valid, bit 58
+            if status >> 63 == 0 { continue }
+            let addr = if status & (1 << 58) != 0 { unsafe { rdmsr(0x402 + 4 * b) } } else { 0 };
+            write!(f, "\nmachine check bank {}: status={:#x} addr={:#x}", b, status, addr)?;
+        }
+        Ok(())
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler(f: &mut TrapFrame) {
     let from_user = f.from_user();
     match f.vector {
         2 => {
             if super::smp::is_panicking() || crate::time::handle_watchdog_nmi(f) {
-                super::cpu::irq_disable();
-                loop { super::cpu::halt(); }
+                super::smp::halt_stopped();
             }
             crate::task::signal::exception(f);
         }
         14 => crate::mm::vm::page_fault(f),
+        18 => machine_check(f),
         32..=127 | 240..=255 => {
             super::gdt::irq_enter();
             crate::irq::dispatch(f.vector as u8, from_user);

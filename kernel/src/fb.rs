@@ -839,11 +839,7 @@ pub fn fbcon_winsize() -> Option<(u16, u16)> {
 }
 
 pub fn fbcon_write(bytes: &[u8]) {
-    let dsr = if let Some(con) = FBCON.lock().as_mut() {
-        con.write_bytes(bytes)
-    } else {
-        None
-    };
+    let dsr = FBCON.lock_for_report().and_then(|mut g| g.as_mut().and_then(|con| con.write_bytes(bytes)));
     if let Some((r, c)) = dsr {
         let rep = format!("\x1b[{};{}R", r, c);
         crate::tty::console_feed_bytes(rep.as_bytes());
@@ -871,11 +867,10 @@ pub fn fbcon_set_text(text: bool) {
     }
 }
 
-/// Re-enable `fbcon` and unlock its spinlock during a kernel panic so panic text
-/// is always visible on bare-metal displays even if a panic occurred mid-print or in graphics mode.
-pub unsafe fn force_unlock_panic() {
-    unsafe { FBCON.force_unlock(); }
-    if let Some(con) = FBCON.lock().as_mut() {
+/// Re-enable `fbcon` during a kernel panic so panic text is visible on bare-metal displays even if the panic
+/// occurred mid-print or in graphics mode. Its lock is taken over only as `lock_for_report` allows.
+pub fn panic_mode() {
+    if let Some(con) = FBCON.lock_for_report().as_mut().and_then(|g| g.as_mut()) {
         con.esc = 0;
         con.fg = 0x00ff_ffff;
         con.bg = 0x0099_1b1b;

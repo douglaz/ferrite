@@ -402,6 +402,16 @@ impl<T: ?Sized> SpinLock<T> {
             Some(SpinGuard { lock: self, irq })
         } else { cpu::irq_restore(irq); None }
     }
+    /// `lock` for what the panic report writes to. The CPU that reports never waits here. A held lock is taken from
+    /// its holder only once every other CPU has stopped for good: the holder is then one of them, or what the panic
+    /// interrupted on this CPU, and neither runs again. Otherwise None: the holder may still be using it.
+    pub fn lock_for_report(&self) -> Option<SpinGuard<'_, T>> {
+        if !crate::arch::smp::is_panic_cpu() { return Some(self.lock()) }
+        if let Some(g) = self.try_lock() { return Some(g) }
+        if !crate::arch::smp::others_stopped() { return None }
+        unsafe { self.force_unlock() }
+        self.try_lock()
+    }
     /// Caller guarantees exclusive access (e.g. panic path).
     pub unsafe fn force_unlock(&self) {
         self.holder.store(UNHELD, Ordering::Relaxed);
