@@ -435,23 +435,31 @@ impl TmpDir {
                 // are left to the caller's slow path, which follows the whole stack of mounts.
                 if next.as_any().downcast_ref::<TmpDir>().is_none() || unsafe { super::mounted_on_ref(next) }.is_some() { return Ok(None) }
             }
-            let sub = next.as_any().downcast_ref::<TmpDir>();
-            // Another filesystem's inode (a file of its own linked into this directory, a node the kernel put
-            // here) may wait for a disk, which nothing under this lock may do: it is asked nothing here, not
-            // even its kind, and the caller's slow path takes over.
-            if sub.is_none() && !no_wait(next) { return Ok(None) }
+            let any = next.as_any();
             let at_end = end == rest.len();
-            if at_end {
-                if follow && next.kind() == S_IFLNK { return Ok(None) }
-                return Ok(Some(f(next)));
-            }
-            if let Some(sub) = sub {
+            if let Some(sub) = any.downcast_ref::<TmpDir>() {
+                if at_end {
+                    return Ok(Some(f(next)));
+                }
                 dir = sub;
                 rest = &rest[end + 1..];
                 depth -= 1;
-            } else {
-                return if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) };
+                continue;
             }
+            // Another filesystem's inode (a file of its own linked into this directory, a node the kernel put
+            // here) may wait for a disk, which nothing under this lock may do: it is asked nothing here, not
+            // even its kind, and the caller's slow path takes over.
+            let t = any.type_id();
+            if t == core::any::TypeId::of::<TmpFile>() {
+                return if at_end { Ok(Some(f(next))) } else { Err(ENOTDIR) };
+            }
+            if t == core::any::TypeId::of::<Symlink>() {
+                return if at_end && !follow { Ok(Some(f(next))) } else { Ok(None) };
+            }
+            if t == core::any::TypeId::of::<DevNode>() || t == core::any::TypeId::of::<super::pipe::Fifo>() {
+                return if at_end { Ok(Some(f(next))) } else { Err(ENOTDIR) };
+            }
+            return Ok(None);
         }
     }
 }

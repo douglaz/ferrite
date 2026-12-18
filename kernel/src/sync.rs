@@ -880,6 +880,10 @@ impl<T: ?Sized> SleepMutex<T> {
     #[inline]
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
         if is_task() { might_sleep("SleepMutex::lock"); }
+        // Fast path: uncontended and unqueued -> single atomic RMW while preserving FIFO order.
+        if self.step(sleep_state::try_take).is_ok() {
+            return self.guard();
+        }
         if can_sleep() {
             let mine = match self.step(|s| Some(sleep_state::take_number(s))) { Ok(s) | Err(s) => sleep_state::next(s) };
             let my_turn = || self.step(|s| sleep_state::take_turn(s, mine)).ok().map(|_| ());

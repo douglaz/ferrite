@@ -500,6 +500,45 @@ mod tests {
         }
     }
 
+    // Fast-path `try_take` before ticket queueing in `SleepMutex::lock`: proves strict mutual exclusion,
+    // no fast-path cutting ahead of a queued waiter, and zero lost wakeups.
+    #[test]
+    fn sleep_mutex_fast_path_exclusion_fifo_and_no_lost_wakeup() {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(|| {
+            let m = Mtx::new();
+            let done = Arc::new(AtomicUsize::new(0));
+            let workers: Vec<_> = (0..3)
+                .map(|_| {
+                    let m = Arc::clone(&m);
+                    let done = Arc::clone(&done);
+                    thread::spawn(move || {
+                        if let Some(s) = m.try_lock() {
+                            m.enter();
+                            assert_eq!(m.served.load(Ordering::SeqCst), st::next(s), "fast path cut ahead of waiter");
+                            done.fetch_add(1, Ordering::SeqCst);
+                            m.unlock();
+                        } else {
+                            let mine = m.lock();
+                            m.enter();
+                            assert_eq!(m.served.load(Ordering::SeqCst), mine);
+                            m.served.store(mine + 1, Ordering::SeqCst);
+                            done.fetch_add(1, Ordering::SeqCst);
+                            m.unlock();
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                w.join().unwrap();
+            }
+            assert_eq!(done.load(Ordering::SeqCst), 3);
+            assert!(!st::held(m.state.load(Ordering::SeqCst)));
+            assert!(!st::queued(m.state.load(Ordering::SeqCst)));
+        });
+    }
+
     // The steps themselves, at the wrap of the numbers.
     #[test]
     fn sleep_state_wraps() {
