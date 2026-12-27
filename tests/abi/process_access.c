@@ -156,12 +156,14 @@ int main(int argc, char **argv) {
         execl(argv[0], argv[0], "exec", NULL);
         _exit(1);
     }
+    long continued = 0;
     for (int i = 0; i < 2; i++) {
         waitpid(child, &status, 0);
         CHECK("stopped", WIFSTOPPED(status));
-        SYS("continue", ptrace(PTRACE_CONT, child, 0, 0));
+        continued |= ptrace(PTRACE_CONT, child, 0, 0); /* reported below: the child prints too */
     }
     waitpid(child, &status, 0);
+    CHECK("continued", continued == 0);
     CHECK("exited", WIFEXITED(status) && WEXITSTATUS(status) == 0);
     return 0;
 }
