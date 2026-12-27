@@ -6,7 +6,7 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 
-#define NON_CANONICAL ((uintptr_t)1 << 47)
+#define NON_CANONICAL ((uintptr_t)1 << 63) /* with four or five levels of page tables */
 #define KERNEL_HALF ((uintptr_t)0xffffffff80000000)
 typedef void (*handler)(int, siginfo_t *, void *);
 
