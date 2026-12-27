@@ -10,7 +10,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::gdt::{UCS, UDS};
 use crate::arch::trap::TrapFrame;
@@ -186,6 +186,8 @@ struct ResumeCmd {
 }
 
 pub struct PtraceState {
+    /// Tells this attachment from a later one.
+    attachment: u64,
     pub tracer_proc: Weak<Process>,
     pub tracer_pid: i32,
     pub seized: bool,
@@ -213,7 +215,9 @@ unsafe impl Send for PtraceState {}
 
 impl PtraceState {
     fn new(tracer: &Arc<Process>, seized: bool, options: u32) -> Self {
+        static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(0);
         Self {
+            attachment: NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed),
             tracer_proc: Arc::downgrade(tracer),
             tracer_pid: tracer.pid,
             seized,
@@ -403,7 +407,7 @@ fn ptrace_stop(
 ) -> Option<u32> {
     // Save live FPU & FS/GS bases so tracer sees exact user register state.
     cur.save_user_state();
-    let tracer = {
+    let (tracer, attachment) = {
         let mut pg = cur.ptrace.lock();
         let Some(ref mut ps) = *pg else { return Some(sig) };
         ps.stopped = true;
@@ -418,7 +422,7 @@ fn ptrace_stop(
         ps.stopped_frame = f as *mut TrapFrame;
         ps.regs_dirty = false;
         ps.fpu_dirty = false;
-        ps.tracer_proc.upgrade()
+        (ps.tracer_proc.upgrade(), ps.attachment)
     };
 
     if let Some(ref tp) = tracer {
@@ -440,17 +444,16 @@ fn ptrace_stop(
         let kill_pending = (cur.sig.lock().pending | cur.proc.shared_pending.load(Ordering::Acquire))
             & signal::bit(SIGKILL)
             != 0;
-        if kill_pending || !is_traced(cur) {
-            let mut pg = cur.ptrace.lock();
-            if let Some(ref mut ps) = *pg {
-                ps.stopped = false;
-                ps.stopped_frame = core::ptr::null_mut();
-                ps.report_pending = false;
-            }
-            return Some(());
-        }
         let mut pg = cur.ptrace.lock();
         let Some(ref mut ps) = *pg else { return Some(()) };
+        // A new attach can come before this detached task runs again.
+        if ps.attachment != attachment { return Some(()) }
+        if kill_pending {
+            ps.stopped = false;
+            ps.stopped_frame = core::ptr::null_mut();
+            ps.report_pending = false;
+            return Some(());
+        }
         if let Some(cmd) = ps.resume_cmd.take() {
             match cmd.mode {
                 ResumeMode::Listen => {
