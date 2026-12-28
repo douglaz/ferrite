@@ -3,10 +3,12 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use crate::errno::*;
+use crate::mm::vm::Mm;
+use crate::sync::SpinLock;
 use crate::task::{self, process, ptrace::{access_snapshot, AccessMode}};
 use super::*;
 
@@ -45,6 +47,40 @@ impl Inode for ProcFile {
     fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | self.mode, nlink: 1, uid: self.uid, gid: self.gid, blksize: 1024, ..Default::default() } }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let data = (self.generate)()?;
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> { Ok(src.len()) }
+    fn truncate(&self, _l: u64) -> KResult<()> { Ok(()) }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
+/// A file about a process's memory. Opening it checks the access and settles which memory it is:
+/// later reads need no access, and find nothing once that memory is gone (Linux `proc_mem_open`).
+struct ProcMemFile { ino: u64, mode: u32, uid: u32, gid: u32, pid: i32, opened: SpinLock<Option<Weak<Mm>>>, show: fn(&Mm) -> Vec<u8> }
+impl ProcMemFile {
+    fn new(pid: i32, mode: u32, uid: u32, gid: u32, show: fn(&Mm) -> Vec<u8>) -> Arc<dyn Inode> {
+        Arc::new(ProcMemFile { ino: alloc_ino(), mode, uid, gid, pid, opened: SpinLock::new(None), show })
+    }
+}
+impl Inode for ProcMemFile {
+    fn on_open(&self, flags: u32) -> KResult<()> {
+        if flags & O_PATH != 0 { return Ok(()) }
+        let Some(t) = proc_task(self.pid) else { return empty_if_zombie(self.pid).map(|_| ()) };
+        let mm = proc_access(&t, || t.mm())?;
+        // One lookup makes one of these. A second open can only come through /proc/PID/fd, and
+        // must not change what the first one shows.
+        self.opened.lock().get_or_insert_with(|| Arc::downgrade(&mm));
+        Ok(())
+    }
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | self.mode, nlink: 1, uid: self.uid, gid: self.gid, blksize: 1024, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let mm = self.opened.lock().as_ref().and_then(Weak::upgrade);
+        let Some(mm) = mm else { return Ok(0) };
+        let data = (self.show)(&mm);
         if off >= data.len() as u64 { return Ok(0) }
         let n = buf.len().min(data.len() - off as usize);
         buf.put(0, &data[off as usize..off as usize + n])?;
@@ -508,12 +544,7 @@ impl Inode for ProcDir {
                         Ok(format!("{} {} 0 0 0 0 0\n", vs, rss).into_bytes())
                     })),
                     "cmdline" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || { let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) }; let mm = t.mm(); let (a, b) = mm.inner.read().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
-                    "environ" => ProcFile::protected(pid, 0o400, uid, gid, Box::new(move || {
-                        let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) };
-                        let mm = proc_access(&t, || t.mm())?;
-                        let (a, b) = mm.inner.read().env;
-                        Ok(mm.read_bytes(a, (b - a) as usize))
-                    })),
+                    "environ" => ProcMemFile::new(pid, 0o400, uid, gid, environ),
                     "comm" => Arc::new(ProcComm { ino: alloc_ino(), pid }),
                     "exe" => link_owned(uid, gid, Box::new(move || {
                         let t = proc_task(pid).ok_or(ESRCH)?;
@@ -536,7 +567,7 @@ impl Inode for ProcDir {
                     "uid_map" => Arc::new(IdMapFile { ino: alloc_ino(), host_pid, is_gid: false }),
                     "gid_map" => Arc::new(IdMapFile { ino: alloc_ino(), host_pid, is_gid: true }),
                     "setgroups" => Arc::new(SetgroupsFile { ino: alloc_ino(), host_pid }),
-                    "maps" => ProcFile::protected(pid, 0o444, uid, gid, Box::new(move || maps(pid))),
+                    "maps" => ProcMemFile::new(pid, 0o444, uid, gid, maps),
                     "mounts" => ProcFile::new_owned(0o444, uid, gid, Box::new(move || {
                         let t = proc_task(pid).ok_or(ESRCH)?;
                         Ok(super::mounts_text_for(&t.ns().mnt_ns))
@@ -849,9 +880,12 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
         c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc, cpu_mask, cpu_list, nvcsw, nivcsw).into_bytes())
 }
 
-fn maps(pid: i32) -> KResult<Vec<u8>> {
-    let Some(t) = proc_task(pid) else { return empty_if_zombie(pid) };
-    let mm = proc_access(&t, || t.mm())?;
+fn environ(mm: &Mm) -> Vec<u8> {
+    let (a, b) = mm.inner.read().env;
+    mm.read_bytes(a, (b - a) as usize)
+}
+
+fn maps(mm: &Mm) -> Vec<u8> {
     let inner = mm.inner.read();
     let mut s = String::new();
     for v in inner.vmas.values() {
@@ -870,5 +904,5 @@ fn maps(pid: i32) -> KResult<Vec<u8>> {
         let line = format!("{:08x}-{:08x} {}{}{}{} {:08x} 00:00 {}", v.start, v.end, r, w, x, p, v.pgoff * 4096, ino);
         if name.is_empty() { s.push_str(&line); s.push('\n'); } else { s.push_str(&format!("{:<73}{}\n", line, name)); }
     }
-    Ok(s.into_bytes())
+    s.into_bytes()
 }

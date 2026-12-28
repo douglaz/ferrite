@@ -4,6 +4,7 @@
 #include "common.h"
 #include <fcntl.h>
 #include <grp.h>
+#include <sched.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -66,7 +67,7 @@ static void visit(pid_t pid, int wake) {
 }
 
 /* `dumpable` below 0 leaves what the change of user made of it. */
-static void scenario(const char *name, int owner, int caller, int dumpable) {
+static void scenario(const char *name, int owner, int caller, int dumpable, int own_namespace) {
     int ready[2], done[2], status;
     char c;
     printf("-- %s\n", name);
@@ -75,6 +76,7 @@ static void scenario(const char *name, int owner, int caller, int dumpable) {
     if (target == 0) {
         close(done[1]);
         become(owner);
+        if (own_namespace) SYS("unshare", unshare(CLONE_NEWUSER));
         if (dumpable >= 0) prctl(PR_SET_DUMPABLE, dumpable);
         printf("dumpable %d\n", prctl(PR_GET_DUMPABLE));
         /* where Yama restricts tracing, let any process try */
@@ -91,6 +93,54 @@ static void scenario(const char *name, int owner, int caller, int dumpable) {
     write(done[1], "d", 1);
     waitpid(target, &status, 0);
     close(ready[0]); close(ready[1]); close(done[0]); close(done[1]);
+}
+
+static void await(int fd) { char c; while (read(fd, &c, 1) < 0 && errno == EINTR) ; }
+
+/* A file opened with access can be read after the access is lost, but shows no later program. */
+static void open_files(const char *self) {
+    static const char *const names[] = { "maps", "environ" };
+    int ready[2], go[2], fds[2], status;
+    char path[64], buf[64], in[16], out[16];
+    printf("-- files opened before the access was lost\n");
+    if (pipe(ready) || pipe(go)) return;
+    pid_t visitor = fork();
+    if (visitor == 0) {
+        become(1700);
+        pid_t target = fork();
+        if (target == 0) {
+            prctl(PR_SET_DUMPABLE, 1);
+            write(ready[1], "r", 1);
+            await(go[0]);
+            prctl(PR_SET_DUMPABLE, 0);
+            write(ready[1], "r", 1);
+            await(go[0]);
+            snprintf(in, sizeof in, "%d", go[0]);
+            snprintf(out, sizeof out, "%d", ready[1]);
+            execle(self, self, in, out, NULL, (char *[]){ "MARK=1", NULL });
+            _exit(1);
+        }
+        await(ready[0]);
+        for (int i = 0; i < 2; i++) {
+            snprintf(path, sizeof path, "/proc/%d/%s", target, names[i]);
+            SYS(names[i], fds[i] = open(path, O_RDONLY));
+        }
+        write(go[1], "g", 1);
+        await(ready[0]);
+        for (int i = 0; i < 2; i++) {
+            snprintf(path, sizeof path, "/proc/%d/%s", target, names[i]);
+            SYS("  open again", open(path, O_RDONLY));
+            CHECK("  read the open one", pread(fds[i], buf, sizeof buf, 0) > 0);
+        }
+        write(go[1], "g", 1);
+        await(ready[0]);
+        for (int i = 0; i < 2; i++) printf("  read after exec: %zd\n", pread(fds[i], buf, sizeof buf, 0));
+        write(go[1], "g", 1);
+        waitpid(target, &status, 0);
+        _exit(0);
+    }
+    waitpid(visitor, &status, 0);
+    close(ready[0]); close(ready[1]); close(go[0]); close(go[1]);
 }
 
 /* A user starts a set-ID copy of this program, which says what it became. */
@@ -128,6 +178,7 @@ static void set_id_programs(const char *self) {
 
 int main(int argc, char **argv) {
     int status = 0;
+    if (argc == 3) { write(atoi(argv[2]), "r", 1); await(atoi(argv[1])); return 0; }
     if (argc == 2) {
         uid_t r, e, s;
         gid_t rg, eg, sg;
@@ -137,12 +188,15 @@ int main(int argc, char **argv) {
                prctl(PR_GET_DUMPABLE), (int)getauxval(AT_SECURE));
         return 0;
     }
-    scenario("another user", 1700, 1701, 1);
-    scenario("a user against root", 0, 1701, 1);
-    scenario("same user, not dumpable", 1700, 1700, 0);
-    scenario("same user, dumpable not set again after setuid", 1700, 1700, -1);
-    scenario("same user", 1700, 1700, 1);
-    scenario("root against a user, not dumpable", 1700, 0, 0);
+    scenario("another user", 1700, 1701, 1, 0);
+    scenario("a user against root", 0, 1701, 1, 0);
+    scenario("another user, target in its own user namespace", 1700, 1701, 1, 1);
+    scenario("same user, not dumpable", 1700, 1700, 0, 0);
+    scenario("same user, dumpable not set again after setuid", 1700, 1700, -1, 0);
+    scenario("same user", 1700, 1700, 1, 0);
+    scenario("root against a user, not dumpable", 1700, 0, 0, 0);
+    scenario("root against a user in its own user namespace", 1700, 0, 1, 1);
+    open_files(argv[0]);
 
     set_id_programs(argv[0]);
 
